@@ -199,6 +199,58 @@ def _load_table(
     return count
 
 
+def _refresh_table_rows(df: pd.DataFrame, tabla: str, engine) -> int:
+    """Reemplaza las filas de una tabla sin eliminar su estructura.
+
+    Esta estrategia se usa para tablas operativas que pueden tener cero filas.
+    Evita que ``if_exists='replace'`` intente ejecutar ``DROP TABLE`` y rompa
+    dependencias existentes en PostgreSQL. Una fuente vacía es un estado válido:
+    la tabla queda vacía y la carga retorna 0.
+    """
+    df = df.copy()
+    df.columns = (
+        df.columns
+        .str.lower()
+        .str.replace(r"[\s\-/]+", "_", regex=True)
+        .str.replace(r"[^a-z0-9_]", "", regex=True)
+        .str.strip("_")
+    )
+
+    for col in df.select_dtypes(include=["Int64", "Int32"]).columns:
+        df[col] = df[col].astype("float64")
+
+    inspector = inspect(engine)
+    if not inspector.has_table(tabla):
+        return _load_table(df, tabla, engine, if_exists="replace")
+
+    columnas_bd = {col["name"] for col in inspector.get_columns(tabla)}
+    columnas_faltantes = [col for col in df.columns if col not in columnas_bd]
+    if columnas_faltantes:
+        raise RuntimeError(
+            f"La tabla '{tabla}' no contiene las columnas requeridas: "
+            f"{columnas_faltantes}"
+        )
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f'DELETE FROM "{tabla}"'))
+            if not df.empty:
+                df.to_sql(
+                    name=tabla,
+                    con=conn,
+                    if_exists="append",
+                    index=False,
+                    chunksize=CHUNK_SIZE,
+                    method="multi",
+                )
+            count = conn.execute(text(f'SELECT COUNT(*) FROM "{tabla}"')).scalar()
+    except SQLAlchemyError as exc:
+        raise RuntimeError(f"Error al refrescar tabla '{tabla}': {exc}") from exc
+
+    log.info("  Confirmado en BD: %d filas en tabla '%s'", count, tabla)
+    return int(count or 0)
+
+
 def _verify_tables(engine, tablas: list[str]) -> None:
     """Imprime un resumen de las tablas cargadas: nombre, filas, columnas."""
     inspector = inspect(engine)
@@ -423,7 +475,9 @@ def run_loading(archivos_proc: dict[str, Path] | None = None) -> dict[str, int]:
             for col_fecha in ["fecha_eta", "fecha_disponibilidad_real"]:
                 if col_fecha in df_transito.columns:
                     df_transito[col_fecha] = df_transito[col_fecha].astype(str)
-            count = _load_table(df_transito, TABLA_FACT_TRANSITO, engine, if_exists="replace")
+            # El tránsito puede venir legítimamente vacío. Conservamos la tabla
+            # y sus dependencias, reemplazando solo sus filas.
+            count = _refresh_table_rows(df_transito, TABLA_FACT_TRANSITO, engine)
             resultados[TABLA_FACT_TRANSITO] = count
         except Exception as exc:
             log.error("Error cargando fact_transito: %s", exc)
