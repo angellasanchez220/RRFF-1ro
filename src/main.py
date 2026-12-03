@@ -42,7 +42,7 @@ def main():
     load_dotenv()
 
     log.info("╔══════════════════════════════════════════════════════════╗")
-    log.info("║      RRFF SOFT — Pipeline de Datos v4.0                ║")
+    log.info("║      RRFF SOFT — Pipeline de Datos v4.0                  ║")
     log.info("╚══════════════════════════════════════════════════════════╝")
 
     # ── FASE 1: Extracción ────────────────────────────────────────────────────
