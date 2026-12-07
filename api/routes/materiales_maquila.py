@@ -188,7 +188,7 @@ def get_mrp_necesidades_materiales():
             return {"ok": False, "data": [], "error": str(e)}
 
 
-@router.get("/{material_id}")
+@router.get("/{material_id:int}")
 def get_material(material_id: int):
     """Detalle de un material de maquila."""
     with engine.connect() as conn:
@@ -555,9 +555,8 @@ async def upload_inventario_materiales(file: UploadFile = File(...), authorizati
     }
 
 
-@router.get("/plantilla-excel")
-def download_plantilla_excel():
-    """Descarga la plantilla Excel con las seis columnas: sku, descripcion, categoria, unidades, costo y stock_minimo."""
+def _build_materiales_template() -> io.BytesIO:
+    """Construye una plantilla XLSX real, con un campo por columna."""
     df_sample = pd.DataFrame([
         {"sku": "ETIQ-50X30", "descripcion": "Etiqueta adhesiva 50x30 mm", "categoria": "ETIQUETA", "unidades": 1500, "costo": 15.50, "stock_minimo": 500},
         {"sku": "MANGA-CEL-20CM", "descripcion": "Manga de celofán transparente 20 cm", "categoria": "MANGA", "unidades": 3200, "costo": 25.00, "stock_minimo": 1000},
@@ -569,13 +568,20 @@ def download_plantilla_excel():
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_sample.to_excel(writer, sheet_name="Inventario_Materiales", index=False)
     output.seek(0)
+    return output
+
+
+@router.get("/plantilla-excel")
+def download_plantilla_excel():
+    """Descarga la plantilla Excel con las seis columnas separadas."""
+    output = _build_materiales_template()
 
     filename = "Plantilla_Inventario_Materiales_Maquila.xlsx"
     return StreamingResponse(
         output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": f"attachment; filename={filename}",
+            "Content-Disposition": f'attachment; filename="{filename}"',
             "Access-Control-Expose-Headers": "Content-Disposition"
         }
     )

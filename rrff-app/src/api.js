@@ -504,8 +504,12 @@ export async function uploadInventarioMateriales(file) {
 export async function downloadPlantillaMaterialesExcel() {
   const res = await fetch(`${BASE}/materiales-maquila/plantilla-excel`, { headers: authHeaders() });
   if (!res.ok) throw new Error('Error al descargar plantilla');
-  const blob = await res.blob();
-  return { blob, filename: 'Plantilla_Inventario_Materiales_Maquila.xlsx' };
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  return {
+    blob: await res.blob(),
+    filename: match?.[1] || 'Plantilla_Inventario_Materiales_Maquila.xlsx',
+  };
 }
 
 export async function downloadExportMaterialesExcel() {

@@ -198,18 +198,13 @@ export default function MaterialesMaquila() {
 
   const [copiedHint, setCopiedHint] = useState(false);
 
-  function handleDownloadPlantilla() {
+  async function handleDownloadPlantilla() {
     try {
-      const csvContent = "\uFEFFsku,descripcion,categoria,unidades,costo,stock_minimo\n" +
-        "ETIQ-50X30,Etiqueta adhesiva 50x30 mm,ETIQUETA,1500,15.50,500\n" +
-        "MANGA-CEL-20CM,Manga de celofán transparente 20 cm,MANGA,3200,25.00,1000\n" +
-        "BOLSA-POLI-10X15,Bolsa polietileno 10x15 cm con cierre,EMPAQUE,850,12.00,300\n" +
-        "CAJA-MAESTRA-100U,Caja de cartón master para 100 unidades,EMPAQUE,45,180.00,20\n";
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const { blob, filename } = await api.downloadPlantillaMaterialesExcel();
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'Plantilla_Inventario_Materiales.csv';
+      a.download = filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -314,7 +309,7 @@ export default function MaterialesMaquila() {
                 style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '9px 14px', fontSize: '0.88rem', fontWeight: 600, background: '#ffffff', border: '1.5px solid #cbd5e1' }}
                 title="Descargar plantilla con columnas: sku, descripcion, categoria, unidades, costo"
               >
-                <span>📄</span> Plantilla Excel / CSV
+                <span>📄</span> Plantilla Excel
               </button>
 
               <button
@@ -820,7 +815,7 @@ export default function MaterialesMaquila() {
                 <div style={{ background: '#f8fafc', border: '1.5px solid #cbd5e1', borderRadius: '8px', padding: '14px', margin: '14px 0 16px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
                     <span style={{ fontSize: '0.84rem', fontWeight: 800, color: '#0f172a' }}>
-                      📋 Columnas obligatorias en la Fila 1 de tu Excel / CSV:
+                      📋 Columnas obligatorias en la Fila 1 de tu Excel:
                     </span>
                     <div style={{ display: 'flex', gap: '6px' }}>
                       <button
@@ -835,7 +830,7 @@ export default function MaterialesMaquila() {
                         onClick={handleDownloadPlantilla}
                         style={{ fontSize: '0.78rem', padding: '4px 10px', background: '#eff6ff', border: '1px solid #93c5fd', color: '#1d4ed8', borderRadius: '4px', cursor: 'pointer', fontWeight: 700 }}
                       >
-                        📥 Descargar Plantilla (.csv)
+                        📥 Descargar Plantilla (.xlsx)
                       </button>
                     </div>
                   </div>
@@ -884,7 +879,7 @@ export default function MaterialesMaquila() {
                   <div style={{ fontSize: '0.75rem', color: '#64748b', lineHeight: 1.4 }}>
                     • <b>Categorías válidas:</b> <code>ETIQUETA</code>, <code>MANGA</code>, <code>EMPAQUE</code>, <code>INSUMO</code> u <code>OTRO</code> (si se omite se asigna INSUMO).<br/>
                     • <b>Columna costo:</b> Costo unitario por unidad del insumo (ej: 15.50). Actualiza la valorización y alimenta el costo automático en recetas de maquila.<br/>
-                    • <b>Formatos admitidos:</b> <code>.xlsx</code>, <code>.xls</code> o <code>.csv</code>.
+                    • <b>Formato recomendado:</b> <code>.xlsx</code>. Descarga la plantilla para conservar cada dato en su propia columna.
                   </div>
                 </div>
 
@@ -899,7 +894,7 @@ export default function MaterialesMaquila() {
                     <input
                       type="file"
                       ref={fileInputRef}
-                      accept=".xlsx,.xls,.csv"
+                      accept=".xlsx,.xls"
                       onChange={e => setSelectedFile(e.target.files[0] || null)}
                       style={{ display: 'none' }}
                     />
@@ -913,7 +908,7 @@ export default function MaterialesMaquila() {
                           Haz clic aquí para seleccionar el archivo Excel
                         </div>
                         <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-                          Formatos admitidos: .xlsx, .xls, .csv
+                          Formatos admitidos: .xlsx, .xls
                         </span>
                       </>
                     )}
