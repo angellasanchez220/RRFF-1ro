@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import * as api from '../api';
 import MaquilaOrdenes from './MaquilaOrdenes';
 
@@ -12,6 +12,9 @@ export default function FamiliasReemplazo() {
   const [currentFamiliaId, setCurrentFamiliaId] = useState(null);
   const [search, setSearch] = useState('');
   const [filterActive, setFilterActive] = useState('all');
+  const [excelImportLoading, setExcelImportLoading] = useState(false);
+  const [excelImportResult, setExcelImportResult] = useState(null);
+  const excelInputRef = useRef(null);
 
   // Catálogo de productos para autocompletado y sugerencias
   const [catalogo, setCatalogo] = useState([]);
@@ -139,6 +142,39 @@ export default function FamiliasReemplazo() {
       a.remove();
     } catch (err) {
       alert("Error al descargar Excel: " + err.message);
+    }
+  }
+
+  async function handleDownloadMaquilaTemplate() {
+    try {
+      const { blob, filename } = await api.downloadMaquilaPlantillaExcel();
+      const url = window.URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      alert(`Error al descargar la plantilla: ${err.message}`);
+    }
+  }
+
+  async function handleUploadMaquilaExcel(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setExcelImportLoading(true);
+    setExcelImportResult(null);
+    try {
+      const result = await api.uploadMaquilaExcel(file);
+      setExcelImportResult({ type: 'success', message: result.mensaje });
+      await loadFamilias();
+    } catch (err) {
+      setExcelImportResult({ type: 'error', message: err.message });
+    } finally {
+      setExcelImportLoading(false);
+      event.target.value = '';
     }
   }
 
@@ -439,7 +475,8 @@ export default function FamiliasReemplazo() {
       const q = search.toLowerCase();
       if (!r.nombre_familia?.toLowerCase().includes(q) && 
           !r.identificador?.toLowerCase().includes(q) &&
-          !r.producto_objetivo?.toLowerCase().includes(q)) {
+          !r.producto_objetivo?.toLowerCase().includes(q) &&
+          !r.codigos_busqueda?.toLowerCase().includes(q)) {
         return false;
       }
     }
@@ -976,29 +1013,55 @@ export default function FamiliasReemplazo() {
                   </p>
                 </div>
                 {view === 'list' && isAdmin && (
-                  <button 
-                    className="btn-primary" 
-                    style={{ padding: '10px 20px', fontSize: '0.95rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}
-                    onClick={() => {
-                      setCurrentFamiliaId(null);
-                      setFormData({ 
-                        nombre_familia: '', 
-                        producto_objetivo: '', 
-                        activa: true, 
-                        tiempo_base_1p_min: '',
-                        unidades_base_tiempo: 100,
-                        costo_hora: '',
-                        costo_maquila_estimado: 0,
-                        miembros: [
-                          { codigo_femaco: '', nombre_componente: '', cantidad_por_unidad: 1.0, prioridad_planificacion: '', costo_unitario: 0, tipo_componente: 'PRODUCTO', unidad_medida: 'UN', no_transformable: false, observacion: '' }
-                        ], 
-                        tiempos: [] 
-                      });
-                      setView('form');
-                    }}
-                  >
-                    <span>➕</span> Nueva Familia / Receta
-                  </button>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                    <input
+                      ref={excelInputRef}
+                      type="file"
+                      accept=".xlsx,.xls"
+                      onChange={handleUploadMaquilaExcel}
+                      style={{ display: 'none' }}
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ padding: '10px 14px', fontWeight: 600 }}
+                      onClick={handleDownloadMaquilaTemplate}
+                    >
+                      📥 Descargar plantilla
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={excelImportLoading}
+                      style={{ padding: '10px 14px', fontWeight: 600 }}
+                      onClick={() => excelInputRef.current?.click()}
+                    >
+                      {excelImportLoading ? '⏳ Importando…' : '📤 Subir Excel'}
+                    </button>
+                    <button
+                      className="btn-primary"
+                      style={{ padding: '10px 20px', fontSize: '0.95rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}
+                      onClick={() => {
+                        setCurrentFamiliaId(null);
+                        setFormData({
+                          nombre_familia: '',
+                          producto_objetivo: '',
+                          activa: true,
+                          tiempo_base_1p_min: '',
+                          unidades_base_tiempo: 100,
+                          costo_hora: '',
+                          costo_maquila_estimado: 0,
+                          miembros: [
+                            { codigo_femaco: '', nombre_componente: '', cantidad_por_unidad: 1.0, prioridad_planificacion: '', costo_unitario: 0, tipo_componente: 'PRODUCTO', unidad_medida: 'UN', no_transformable: false, observacion: '' }
+                          ],
+                          tiempos: []
+                        });
+                        setView('form');
+                      }}
+                    >
+                      <span>➕</span> Nueva Familia / Receta
+                    </button>
+                  </div>
                 )}
                 {view !== 'list' && (
                   <button className="btn-secondary" style={{ padding: '8px 16px', fontWeight: 600 }} onClick={() => setView('list')}>
@@ -1008,6 +1071,15 @@ export default function FamiliasReemplazo() {
               </div>
 
               {error && <div className="alert-error" style={{ marginBottom: '1rem', color: '#b91c1c', background: '#fee2e2', padding: '12px', borderRadius: '6px' }}>{error}</div>}
+              {excelImportResult && (
+                <div style={{
+                  marginBottom: '1rem', padding: '12px', borderRadius: '6px', fontWeight: 600,
+                  color: excelImportResult.type === 'success' ? '#166534' : '#991b1b',
+                  background: excelImportResult.type === 'success' ? '#dcfce7' : '#fee2e2',
+                }}>
+                  {excelImportResult.type === 'success' ? '✅ ' : '⚠️ '}{excelImportResult.message}
+                </div>
+              )}
 
               {/* ── VISTA LISTADO ── */}
               {view === 'list' && (
@@ -1015,7 +1087,7 @@ export default function FamiliasReemplazo() {
                   <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
                     <input 
                       type="text" 
-                      placeholder="🔍 Buscar por nombre de familia, código o producto objetivo..." 
+                      placeholder="🔍 Buscar por familia, SKU, código FEMACO o producto objetivo..."
                       value={search} 
                       onChange={e => setSearch(e.target.value)}
                       style={{ flex: 1, minWidth: '260px', padding: '10px 14px', borderRadius: '6px', border: '1.5px solid #cbd5e1' }}

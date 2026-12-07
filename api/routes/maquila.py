@@ -1,5 +1,5 @@
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, Header, HTTPException, Body
+from fastapi import APIRouter, Header, HTTPException, Body, File, UploadFile
 from fastapi.responses import StreamingResponse
 import io
 import math
@@ -9,6 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 import time
 import uuid
+import unicodedata
 
 from api.db import engine
 from api.routes.auth import decode_token, _get_auth_header
@@ -58,6 +59,298 @@ def _check_descontinuados(conn, codigos):
         bad_codigos = ", ".join(sorted(set(descontinuados)))
         raise ValueError(f"Los siguientes códigos están descontinuados en catálogo: {bad_codigos}")
 
+
+def _normalize_excel_header(value) -> str:
+    text_value = unicodedata.normalize("NFD", str(value or ""))
+    text_value = "".join(char for char in text_value if unicodedata.category(char) != "Mn")
+    return "_".join(text_value.strip().upper().replace("/", " ").split())
+
+
+def _excel_text(value, default="") -> str:
+    if value is None or pd.isna(value):
+        return default
+    text_value = str(value).strip()
+    return default if text_value.lower() == "nan" else text_value
+
+
+def _excel_code(value) -> str:
+    text_value = _excel_text(value).upper()
+    if text_value.endswith(".0"):
+        numeric_part = text_value[:-2]
+        if numeric_part.isdigit():
+            return numeric_part
+    return text_value
+
+
+def _excel_bool(value, default=False) -> bool:
+    text_value = _excel_text(value).upper()
+    if not text_value:
+        return default
+    if text_value in {"SI", "SÍ", "TRUE", "VERDADERO", "1", "ACTIVA", "ACTIVO", "X"}:
+        return True
+    if text_value in {"NO", "FALSE", "FALSO", "0", "INACTIVA", "INACTIVO"}:
+        return False
+    raise ValueError(f"valor booleano inválido '{value}' (usa SI o NO)")
+
+
+def _excel_float(value, default=0.0, minimum=None) -> float:
+    if value is None or pd.isna(value) or _excel_text(value) == "":
+        return float(default)
+    try:
+        number = float(str(value).replace(",", "."))
+    except (TypeError, ValueError):
+        raise ValueError(f"valor numérico inválido '{value}'")
+    if minimum is not None and number < minimum:
+        raise ValueError(f"el valor debe ser mayor o igual a {minimum}")
+    return number
+
+
+def _parse_maquila_excel(contents: bytes) -> list[dict]:
+    """Convierte la plantilla de familias en grupos listos para importar."""
+    try:
+        workbook = pd.ExcelFile(io.BytesIO(contents))
+        sheet_name = next(
+            (name for name in workbook.sheet_names if _normalize_excel_header(name) == "FAMILIAS_MAQUILA"),
+            workbook.sheet_names[0],
+        )
+        df = workbook.parse(sheet_name=sheet_name)
+    except Exception as exc:
+        raise ValueError(f"No se pudo leer el Excel: {exc}") from exc
+
+    if df.empty:
+        raise ValueError("El Excel está vacío")
+
+    aliases = {
+        "ID_FAMILIA": {"ID_FAMILIA", "FAMILIA_ID", "ID"},
+        "NOMBRE_FAMILIA": {"NOMBRE_FAMILIA", "FAMILIA", "NOMBRE_RECETA", "RECETA"},
+        "ACTIVA": {"ACTIVA", "ESTADO"},
+        "PRODUCTO_OBJETIVO": {"PRODUCTO_OBJETIVO", "OBJETIVO"},
+        "TIEMPO_BASE_1P_MIN": {"TIEMPO_BASE_1P_MIN", "TIEMPO_BASE", "MINUTOS_BASE"},
+        "UNIDADES_BASE_TIEMPO": {"UNIDADES_BASE_TIEMPO", "UNIDADES_BASE", "BASE_UNIDADES"},
+        "COSTO_HORA": {"COSTO_HORA", "VALOR_HORA"},
+        "COSTO_MAQUILA_ESTIMADO": {"COSTO_MAQUILA_ESTIMADO", "COSTO_MAQUILA"},
+        "CODIGO_O_SKU": {"CODIGO_O_SKU", "CODIGO_SKU", "CODIGO_FEMACO", "SKU", "CODIGO"},
+        "TIPO_COMPONENTE": {"TIPO_COMPONENTE", "TIPO"},
+        "NOMBRE_COMPONENTE": {"NOMBRE_COMPONENTE", "NOMBRE_PRODUCTO", "DESCRIPCION"},
+        "CANTIDAD_POR_UNIDAD": {"CANTIDAD_POR_UNIDAD", "CANTIDAD", "FACTOR"},
+        "NO_TRANSFORMABLE": {"NO_TRANSFORMABLE", "NO_MAQUILABLE"},
+        "PRIORIDAD_PLANIFICACION": {"PRIORIDAD_PLANIFICACION", "PRIORIDAD"},
+        "UNIDAD_MEDIDA": {"UNIDAD_MEDIDA", "UM", "UNIDAD"},
+        "COSTO_UNITARIO": {"COSTO_UNITARIO", "COSTO"},
+        "OBSERVACION": {"OBSERVACION", "OBSERVACIONES", "NOTA"},
+    }
+    normalized_columns = {_normalize_excel_header(column): column for column in df.columns}
+    resolved = {}
+    for canonical, variants in aliases.items():
+        resolved[canonical] = next(
+            (normalized_columns[variant] for variant in variants if variant in normalized_columns),
+            None,
+        )
+
+    missing = [name for name in ("NOMBRE_FAMILIA", "CODIGO_O_SKU") if not resolved[name]]
+    if missing:
+        raise ValueError(
+            "Faltan columnas obligatorias: " + ", ".join(missing)
+            + f". Columnas detectadas: {list(df.columns)}"
+        )
+
+    groups = {}
+    errors = []
+    for index, row in df.iterrows():
+        row_number = index + 2
+        family_name = _excel_text(row.get(resolved["NOMBRE_FAMILIA"]))
+        raw_code = _excel_code(row.get(resolved["CODIGO_O_SKU"]))
+        if not family_name and not raw_code:
+            continue
+        if not family_name or not raw_code:
+            errors.append(f"Fila {row_number}: NOMBRE_FAMILIA y CODIGO_O_SKU son obligatorios")
+            continue
+
+        family_id = None
+        if resolved["ID_FAMILIA"]:
+            raw_id = row.get(resolved["ID_FAMILIA"])
+            if raw_id is not None and not pd.isna(raw_id) and _excel_text(raw_id):
+                try:
+                    family_id = int(float(raw_id))
+                except (TypeError, ValueError):
+                    errors.append(f"Fila {row_number}: ID_FAMILIA inválido '{raw_id}'")
+                    continue
+
+        key = f"ID:{family_id}" if family_id else f"NAME:{family_name.strip().upper()}"
+        try:
+            component_type = _excel_text(
+                row.get(resolved["TIPO_COMPONENTE"]) if resolved["TIPO_COMPONENTE"] else None,
+                "PRODUCTO",
+            ).upper()
+            if component_type not in {"PRODUCTO", "MATERIAL", "INSUMO"}:
+                raise ValueError("TIPO_COMPONENTE debe ser PRODUCTO o MATERIAL")
+            if component_type == "INSUMO":
+                component_type = "MATERIAL"
+
+            priority = None
+            if resolved["PRIORIDAD_PLANIFICACION"]:
+                raw_priority = row.get(resolved["PRIORIDAD_PLANIFICACION"])
+                if raw_priority is not None and not pd.isna(raw_priority) and _excel_text(raw_priority):
+                    priority = int(float(raw_priority))
+                    if priority <= 0:
+                        priority = None
+
+            group = groups.setdefault(key, {
+                "id": family_id,
+                "nombre_familia": family_name,
+                "activa": _excel_bool(
+                    row.get(resolved["ACTIVA"]) if resolved["ACTIVA"] else None,
+                    True,
+                ),
+                "producto_objetivo": _excel_code(
+                    row.get(resolved["PRODUCTO_OBJETIVO"]) if resolved["PRODUCTO_OBJETIVO"] else None
+                ) or None,
+                "tiempo_base_1p_min": _excel_float(
+                    row.get(resolved["TIEMPO_BASE_1P_MIN"]) if resolved["TIEMPO_BASE_1P_MIN"] else None,
+                    0,
+                    0,
+                ) or None,
+                "unidades_base_tiempo": int(_excel_float(
+                    row.get(resolved["UNIDADES_BASE_TIEMPO"]) if resolved["UNIDADES_BASE_TIEMPO"] else None,
+                    100,
+                    1,
+                )),
+                "costo_hora": _excel_float(
+                    row.get(resolved["COSTO_HORA"]) if resolved["COSTO_HORA"] else None,
+                    0,
+                    0,
+                ),
+                "costo_maquila_estimado": _excel_float(
+                    row.get(resolved["COSTO_MAQUILA_ESTIMADO"]) if resolved["COSTO_MAQUILA_ESTIMADO"] else None,
+                    0,
+                    0,
+                ),
+                "miembros": [],
+            })
+            if group["nombre_familia"].strip().upper() != family_name.strip().upper():
+                raise ValueError("el mismo ID_FAMILIA no puede tener nombres distintos")
+
+            group["miembros"].append({
+                "raw_code": raw_code,
+                "tipo_componente": component_type,
+                "nombre_componente": _excel_text(
+                    row.get(resolved["NOMBRE_COMPONENTE"]) if resolved["NOMBRE_COMPONENTE"] else None
+                ),
+                "cantidad_por_unidad": _excel_float(
+                    row.get(resolved["CANTIDAD_POR_UNIDAD"]) if resolved["CANTIDAD_POR_UNIDAD"] else None,
+                    1,
+                    0.000001,
+                ),
+                "no_transformable": _excel_bool(
+                    row.get(resolved["NO_TRANSFORMABLE"]) if resolved["NO_TRANSFORMABLE"] else None,
+                    False,
+                ),
+                "prioridad_planificacion": priority if component_type == "PRODUCTO" else None,
+                "unidad_medida": _excel_text(
+                    row.get(resolved["UNIDAD_MEDIDA"]) if resolved["UNIDAD_MEDIDA"] else None,
+                    "UN",
+                ).upper(),
+                "costo_unitario": _excel_float(
+                    row.get(resolved["COSTO_UNITARIO"]) if resolved["COSTO_UNITARIO"] else None,
+                    0,
+                    0,
+                ),
+                "observacion": _excel_text(
+                    row.get(resolved["OBSERVACION"]) if resolved["OBSERVACION"] else None
+                ),
+                "row_number": row_number,
+            })
+        except (TypeError, ValueError) as exc:
+            errors.append(f"Fila {row_number}: {exc}")
+
+    if errors:
+        raise ValueError("; ".join(errors[:20]))
+    if not groups:
+        raise ValueError("El Excel no contiene familias válidas")
+    return list(groups.values())
+
+
+def _resolve_import_component(conn, raw_code: str, component_type: str) -> dict:
+    code = str(raw_code or "").strip().upper()
+    if component_type == "MATERIAL":
+        row = conn.execute(text("""
+            SELECT sku, nombre
+            FROM materiales_maquila
+            WHERE UPPER(TRIM(sku)) = :code
+            LIMIT 1
+        """), {"code": code}).fetchone()
+        if not row:
+            raise ValueError(
+                f"material '{code}' no existe en Materiales Maquila; créalo antes de importarlo"
+            )
+        return {"codigo": str(row[0]).strip().upper(), "nombre": str(row[1] or "")}
+
+    row = conn.execute(text("""
+        SELECT sku, codigo_femaco, nombre_producto
+        FROM planificacion_sop
+        WHERE UPPER(TRIM(COALESCE(sku, ''))) = :code
+           OR UPPER(TRIM(COALESCE(codigo_femaco, ''))) = :code
+        LIMIT 1
+    """), {"code": code}).fetchone()
+    if not row:
+        row = conn.execute(text("""
+            SELECT sku, codigo_femaco, nombre_producto
+            FROM dim_productos
+            WHERE UPPER(TRIM(COALESCE(sku, ''))) = :code
+               OR UPPER(TRIM(COALESCE(codigo_femaco, ''))) = :code
+            LIMIT 1
+        """), {"code": code}).fetchone()
+    if not row:
+        raise ValueError(f"SKU o código FEMACO '{code}' no existe en el catálogo")
+    return {
+        "codigo": str(row[1] or row[0]).strip().upper(),
+        "sku": str(row[0] or "").strip().upper(),
+        "nombre": str(row[2] or ""),
+    }
+
+
+def _build_maquila_template() -> io.BytesIO:
+    columns = [
+        "ID_FAMILIA", "NOMBRE_FAMILIA", "ACTIVA", "PRODUCTO_OBJETIVO",
+        "TIEMPO_BASE_1P_MIN", "UNIDADES_BASE_TIEMPO", "COSTO_HORA",
+        "COSTO_MAQUILA_ESTIMADO", "CODIGO_O_SKU", "TIPO_COMPONENTE",
+        "NOMBRE_COMPONENTE", "CANTIDAD_POR_UNIDAD", "NO_TRANSFORMABLE",
+        "PRIORIDAD_PLANIFICACION", "UNIDAD_MEDIDA", "COSTO_UNITARIO", "OBSERVACION",
+    ]
+    sample = pd.DataFrame([
+        [None, "Familia ejemplo", "SI", "", 30, 100, 5000, 0, "SKU-0001", "PRODUCTO", "", 1, "NO", 1, "UN", 0, "Acepta SKU o código FEMACO"],
+        [None, "Familia ejemplo", "SI", "", 30, 100, 5000, 0, "COD-FEMACO-2", "PRODUCTO", "", 1, "NO", 2, "UN", 0, "Segundo integrante"],
+        [None, "Familia ejemplo", "SI", "", 30, 100, 5000, 0, "ETIQ-EJEMPLO", "MATERIAL", "Etiqueta", 1, "NO", None, "UN", 10, "Debe existir en Materiales Maquila"],
+    ], columns=columns)
+    instructions = pd.DataFrame({
+        "INSTRUCCIONES": [
+            "Una fila por producto o material; repite NOMBRE_FAMILIA en todas las filas del grupo.",
+            "CODIGO_O_SKU acepta el SKU universal o el código FEMACO para productos.",
+            "TIPO_COMPONENTE: PRODUCTO o MATERIAL. Los materiales deben existir en Materiales Maquila.",
+            "ID_FAMILIA es opcional. Si viene informado, actualiza esa familia; si no, se busca por nombre exacto.",
+            "Al actualizar una familia se reemplaza su composición, pero se conservan sus pruebas de tiempo.",
+            "ACTIVA y NO_TRANSFORMABLE aceptan SI o NO.",
+        ]
+    })
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        sample.to_excel(writer, sheet_name="FAMILIAS_MAQUILA", index=False)
+        instructions.to_excel(writer, sheet_name="INSTRUCCIONES", index=False)
+        ws = writer.book["FAMILIAS_MAQUILA"]
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        from openpyxl.styles import Font, PatternFill, Alignment
+        for cell in ws[1]:
+            cell.fill = PatternFill("solid", fgColor="1F4E78")
+            cell.font = Font(color="FFFFFF", bold=True)
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for column in ws.columns:
+            max_length = max(len(str(cell.value or "")) for cell in column)
+            ws.column_dimensions[column[0].column_letter].width = min(max(max_length + 2, 12), 34)
+        writer.book["INSTRUCCIONES"].column_dimensions["A"].width = 110
+    output.seek(0)
+    return output
+
 @router.get("/recetas")
 def get_recetas():
     # Internamente llamamos "recetas" a la ruta por compatibilidad, pero representan Familias y Recetas de Maquila
@@ -75,6 +368,14 @@ def get_recetas():
                     COALESCE(r.costo_hora, 0) as costo_hora,
                     COALESCE(r.costo_maquila_estimado, 0) as costo_maquila_estimado,
                     r.producto_objetivo,
+                    COALESCE((
+                        SELECT STRING_AGG(DISTINCT CONCAT_WS(' ', c.sku_componente, p.sku, p.codigo_femaco), ' ')
+                        FROM receta_maquila_componentes c
+                        LEFT JOIN planificacion_sop p
+                               ON TRIM(p.codigo_femaco) = TRIM(c.sku_componente)
+                               OR TRIM(p.sku) = TRIM(c.sku_componente)
+                        WHERE c.receta_id = r.id
+                    ), '') AS codigos_busqueda,
                     (SELECT COUNT(*) FROM receta_maquila_componentes c WHERE c.receta_id = r.id) as cantidad_miembros,
                     (SELECT COUNT(*) FROM receta_maquila_componentes c WHERE c.receta_id = r.id AND COALESCE(c.tipo_componente, 'PRODUCTO') = 'PRODUCTO') as cantidad_productos,
                     (SELECT COUNT(*) FROM receta_maquila_componentes c WHERE c.receta_id = r.id AND COALESCE(c.tipo_componente, 'PRODUCTO') != 'PRODUCTO') as cantidad_materiales,
@@ -89,6 +390,165 @@ def get_recetas():
             return {"data": df_recetas.to_dict(orient="records")}
         except Exception as e:
             return {"data": [], "error": str(e)}
+
+
+@router.get("/recetas/plantilla-excel")
+def download_maquila_template():
+    output = _build_maquila_template()
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": "attachment; filename=Plantilla_Familias_Maquila.xlsx",
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
+    )
+
+
+@router.post("/recetas/importar-excel")
+async def import_maquila_excel(
+    file: UploadFile = File(...),
+    authorization: str = Header(None),
+):
+    _require_admin(authorization)
+    filename = str(file.filename or "").lower()
+    if not filename.endswith((".xlsx", ".xls")):
+        raise HTTPException(status_code=400, detail="Solo se aceptan archivos Excel (.xlsx, .xls)")
+    try:
+        groups = _parse_maquila_excel(await file.read())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    created = 0
+    updated = 0
+    imported_components = 0
+    try:
+        with engine.begin() as conn:
+            for group in groups:
+                existing = None
+                if group["id"]:
+                    existing = conn.execute(
+                        text("SELECT id FROM recetas_maquila WHERE id = :id"),
+                        {"id": group["id"]},
+                    ).fetchone()
+                    if not existing:
+                        raise ValueError(f"ID_FAMILIA {group['id']} no existe")
+                else:
+                    matches = conn.execute(text("""
+                        SELECT id FROM recetas_maquila
+                        WHERE UPPER(TRIM(descripcion)) = :name
+                    """), {"name": group["nombre_familia"].strip().upper()}).fetchall()
+                    if len(matches) > 1:
+                        raise ValueError(
+                            f"La familia '{group['nombre_familia']}' está duplicada; usa ID_FAMILIA"
+                        )
+                    existing = matches[0] if matches else None
+
+                resolved_members = []
+                for member in group["miembros"]:
+                    try:
+                        resolved = _resolve_import_component(
+                            conn, member["raw_code"], member["tipo_componente"]
+                        )
+                    except ValueError as exc:
+                        raise ValueError(f"Fila {member['row_number']}: {exc}") from exc
+                    resolved_members.append({**member, **resolved})
+
+                resolved_codes = [member["codigo"] for member in resolved_members]
+                if len(resolved_codes) != len(set(resolved_codes)):
+                    raise ValueError(
+                        f"La familia '{group['nombre_familia']}' contiene productos o materiales duplicados"
+                    )
+                product_codes = [
+                    member["codigo"] for member in resolved_members
+                    if member["tipo_componente"] == "PRODUCTO"
+                ]
+                _check_descontinuados(conn, product_codes)
+
+                if existing:
+                    family_id = int(existing[0])
+                    conn.execute(text("""
+                        UPDATE recetas_maquila
+                        SET descripcion = :name, activa = :active,
+                            producto_objetivo = :target,
+                            tiempo_base_1p_min = :base_minutes,
+                            unidades_base_tiempo = :base_units,
+                            costo_hora = :hour_cost,
+                            costo_maquila_estimado = :make_cost,
+                            fecha_actualizacion = NOW()
+                        WHERE id = :id
+                    """), {
+                        "name": group["nombre_familia"], "active": group["activa"],
+                        "target": group["producto_objetivo"],
+                        "base_minutes": group["tiempo_base_1p_min"],
+                        "base_units": group["unidades_base_tiempo"],
+                        "hour_cost": group["costo_hora"],
+                        "make_cost": group["costo_maquila_estimado"], "id": family_id,
+                    })
+                    conn.execute(
+                        text("DELETE FROM receta_maquila_componentes WHERE receta_id = :id"),
+                        {"id": family_id},
+                    )
+                    updated += 1
+                else:
+                    family_id = conn.execute(text("""
+                        INSERT INTO recetas_maquila (
+                            sku_maquilable, descripcion, activa, producto_objetivo,
+                            tiempo_base_1p_min, unidades_base_tiempo,
+                            costo_hora, costo_maquila_estimado
+                        ) VALUES (
+                            :identifier, :name, :active, :target,
+                            :base_minutes, :base_units, :hour_cost, :make_cost
+                        ) RETURNING id
+                    """), {
+                        "identifier": f"FAM-{uuid.uuid4().hex[:16].upper()}",
+                        "name": group["nombre_familia"], "active": group["activa"],
+                        "target": group["producto_objetivo"],
+                        "base_minutes": group["tiempo_base_1p_min"],
+                        "base_units": group["unidades_base_tiempo"],
+                        "hour_cost": group["costo_hora"],
+                        "make_cost": group["costo_maquila_estimado"],
+                    }).scalar_one()
+                    created += 1
+
+                for member in resolved_members:
+                    conn.execute(text("""
+                        INSERT INTO receta_maquila_componentes (
+                            receta_id, sku_componente, cantidad_por_unidad,
+                            no_transformable, tipo_componente, nombre_componente,
+                            unidad_medida, costo_unitario, observacion,
+                            prioridad_planificacion
+                        ) VALUES (
+                            :family_id, :code, :quantity, :not_transformable,
+                            :component_type, :component_name, :unit, :unit_cost,
+                            :observation, :priority
+                        )
+                    """), {
+                        "family_id": family_id, "code": member["codigo"],
+                        "quantity": member["cantidad_por_unidad"],
+                        "not_transformable": member["no_transformable"],
+                        "component_type": member["tipo_componente"],
+                        "component_name": member["nombre_componente"] or member["nombre"],
+                        "unit": member["unidad_medida"], "unit_cost": member["costo_unitario"],
+                        "observation": member["observacion"],
+                        "priority": member["prioridad_planificacion"],
+                    })
+                    imported_components += 1
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error importando familias: {exc}")
+
+    return {
+        "ok": True,
+        "mensaje": (
+            f"Importación completada: {created} familias creadas, "
+            f"{updated} actualizadas y {imported_components} componentes cargados."
+        ),
+        "creadas": created,
+        "actualizadas": updated,
+        "componentes": imported_components,
+    }
 
 @router.get("/recetas/{receta_id}")
 def get_receta(receta_id: int):

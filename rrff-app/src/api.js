@@ -369,6 +369,29 @@ export async function fetchRecetas() {
   return res.json();
 }
 
+export async function downloadMaquilaPlantillaExcel() {
+  const res = await fetch(`${BASE}/maquila/recetas/plantilla-excel`, { headers: authHeaders() });
+  if (!res.ok) throw new Error('No se pudo descargar la plantilla de Maquila');
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  return {
+    blob: await res.blob(),
+    filename: match?.[1] || 'Plantilla_Familias_Maquila.xlsx',
+  };
+}
+
+export async function uploadMaquilaExcel(file) {
+  const formData = new FormData();
+  formData.append('file', file);
+  const headers = authHeaders();
+  delete headers['Content-Type'];
+  const res = await fetch(`${BASE}/maquila/recetas/importar-excel`, {
+    method: 'POST', headers, body: formData,
+  });
+  if (!res.ok) throw new Error((await res.json()).detail || 'Error importando familias de Maquila');
+  return res.json();
+}
+
 export async function fetchRecetaDetail(id) {
   const res = await fetch(`${BASE}/maquila/recetas/${id}`, { headers: authHeaders() });
   if (!res.ok) throw new Error('Error cargando detalle de receta');
