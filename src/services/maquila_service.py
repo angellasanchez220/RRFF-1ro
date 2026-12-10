@@ -6,7 +6,6 @@ from sqlalchemy import text
 
 
 FORMATOS_MAQUILA = ("CR", "PDQ", "MB")
-PRIORIDAD_FORMATO_DEFAULT = {"LINEAL": 1, "CR": 2, "MB": 3, "PDQ": 3}
 
 
 def _normalizar_identificador(value):
@@ -96,11 +95,6 @@ def ajustar_formatos_contexto_familia(miembros):
     return adjusted
 
 
-def prioridad_formato_default(formato):
-    """Orden base editable: LINEAL, CR y al final los muebles MB/PDQ."""
-    return PRIORIDAD_FORMATO_DEFAULT.get(str(formato or "").strip().upper(), 99)
-
-
 def is_discontinued(value):
     """Normaliza los estados que el planner trata como descontinuados."""
     if value is None:
@@ -153,6 +147,7 @@ def build_product_lookup_by_internal_code(df, ritmo_col="ritmo_mensual"):
                 codigo,
                 row.get("nombre_producto"),
             ),
+            "costo_compra": 0 if pd.isna(row.get("costo_compra")) else float(row.get("costo_compra") or 0),
         }
 
     return lookup
@@ -174,10 +169,11 @@ def build_maquila_families(conn, lookup_dict):
                r.sku_maquilable,
                COALESCE(NULLIF(TRIM(r.descripcion), ''), r.sku_maquilable) AS nombre_familia,
                r.producto_objetivo,
+               COALESCE(r.costo_maquila_estimado, 0) AS costo_maquila_estimado,
                c.id AS componente_id,
                c.sku_componente,
                COALESCE(c.cantidad_por_unidad, 1.0) AS cantidad_por_unidad,
-               c.prioridad_planificacion,
+               COALESCE(c.costo_unitario, 0) AS costo_unitario,
                COALESCE(c.no_transformable, FALSE) as no_transformable,
                COALESCE(c.observacion, '') AS observacion
         FROM recetas_maquila r
@@ -217,16 +213,12 @@ def build_maquila_families(conn, lookup_dict):
                 "id": int(row["familia_id"]),
                 "nombre": str(row["nombre_familia"]).strip(),
                 "producto_objetivo": str(row.get("producto_objetivo") or "").strip().upper(),
+                "costo_maquila_estimado": float(row.get("costo_maquila_estimado") or 0),
             }
             componentes_por_familia.setdefault(padre, []).append({
                 "nodo": hijo,
                 "cantidad_por_unidad": float(row.get("cantidad_por_unidad") or 1.0),
-                "prioridad_planificacion": (
-                    int(row.get("prioridad_planificacion"))
-                    if pd.notna(row.get("prioridad_planificacion"))
-                    and float(row.get("prioridad_planificacion")) > 0
-                    else None
-                ),
+                "costo_unitario": float(row.get("costo_unitario") or 0),
                 "no_transformable": nt,
                 "componente_id": int(row.get("componente_id") or 0),
                 "observacion": str(row.get("observacion") or "").strip(),
@@ -273,6 +265,7 @@ def build_maquila_families(conn, lookup_dict):
                 real_codigo,
                 info.get("nombre_producto"),
             ),
+            "costo_compra": float(info.get("costo_compra") or 0),
         }
 
     for codigo in todos_skus:
@@ -302,19 +295,6 @@ def build_maquila_families(conn, lookup_dict):
                 continue
                 
             info = get_info(nodo_alcanzable)
-            configured_priorities = [
-                component.get("prioridad_planificacion")
-                for family_node in visitados
-                for component in componentes_por_familia.get(family_node, [])
-                if component.get("nodo") == nodo_alcanzable
-                and component.get("prioridad_planificacion") is not None
-            ]
-            info["prioridad_configurada"] = bool(configured_priorities)
-            info["prioridad_planificacion"] = (
-                min(configured_priorities)
-                if configured_priorities
-                else prioridad_formato_default(info["formato_compra"])
-            )
             familia_list.append(info)
             if not info["descontinuado"]:
                 stock_bruto += info["stock_act"]
@@ -328,17 +308,6 @@ def build_maquila_families(conn, lookup_dict):
                     ritmo_reemplazable += info["ritmo_mensual"]
 
         familia_list = ajustar_formatos_contexto_familia(familia_list)
-        formatos_por_codigo = {
-            str(member.get("codigo_femaco") or "").strip().upper(): member.get("formato_compra")
-            for member in familia_list
-        }
-        for member in familia_list:
-            if not member.get("prioridad_configurada"):
-                member["prioridad_planificacion"] = prioridad_formato_default(
-                    member.get("formato_compra")
-                )
-            member.pop("prioridad_configurada", None)
-
         familias_conectadas = [
             familia_meta[nodo]
             for nodo in sorted(visitados)
@@ -362,33 +331,38 @@ def build_maquila_families(conn, lookup_dict):
                 for origen in componentes:
                     if origen["nodo"] == destino["nodo"] or origen["no_transformable"]:
                         continue
-                    origen_codigo = get_info(origen["nodo"])["codigo_femaco"]
-                    conversiones.append({
+                    origen_info = get_info(origen["nodo"])
+                    origen_codigo = origen_info["codigo_femaco"]
+                    cantidad_origen = max(float(origen["cantidad_por_unidad"]), 0.0001)
+                    cantidad_destino = 1.0
+                    costo_origen = float(
+                        origen.get("costo_unitario")
+                        or origen_info.get("costo_compra")
+                        or 0
+                    )
+                    costo_maquila = float(meta.get("costo_maquila_estimado") or 0)
+                    conversion = {
                         "receta_id": meta["id"],
                         "nombre_receta": meta["nombre"],
                         "origen": str(origen_codigo).strip().upper(),
                         "destino": str(destino_codigo).strip().upper(),
-                        "cantidad_origen": max(float(origen["cantidad_por_unidad"]), 0.0001),
-                        "cantidad_destino": 1.0,
-                        "prioridad_origen": (
-                            origen.get("prioridad_planificacion")
-                            or prioridad_formato_default(
-                                formatos_por_codigo.get(
-                                    str(origen_codigo).strip().upper(),
-                                    get_info(origen["nodo"])["formato_compra"],
-                                )
-                            )
+                        "cantidad_origen": cantidad_origen,
+                        "cantidad_destino": cantidad_destino,
+                        "costo_origen_unitario": costo_origen,
+                        "costo_maquila_unitario": costo_maquila,
+                        "costo_total_unitario": round(
+                            (cantidad_origen * costo_origen + costo_maquila)
+                            / cantidad_destino,
+                            4,
                         ),
-                        "prioridad_destino": (
-                            destino.get("prioridad_planificacion")
-                            or prioridad_formato_default(
-                                formatos_por_codigo.get(
-                                    str(destino_codigo).strip().upper(),
-                                    get_info(destino["nodo"])["formato_compra"],
-                                )
-                            )
-                        ),
-                    })
+                        "costo_completo": costo_origen > 0,
+                    }
+                    conversiones.append(conversion)
+                    if not conversion["costo_completo"]:
+                        ambiguedades_conversion.append(
+                            f"Falta costo del producto origen {origen_codigo}; "
+                            f"no se puede comparar económicamente su conversión a {destino_codigo}"
+                        )
 
         # Si dos recetas definen factores distintos para el mismo par, no se
         # elige uno silenciosamente: el simulador lo reportara como ambiguo.

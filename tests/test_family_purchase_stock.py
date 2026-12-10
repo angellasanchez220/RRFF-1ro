@@ -209,15 +209,15 @@ class ProjectedPurchaseTests(unittest.TestCase):
         self.assertEqual(result.loc["PACK-BASE", "prioridad_planificacion"], 1)
         self.assertEqual(result.loc["PACK-MB", "prioridad_planificacion"], 2)
 
-    def test_default_priority_uses_cr_before_furniture(self):
+    def test_cheapest_complete_conversion_is_used_first(self):
         rows = [
             row("AMB-L", "Producto", 0, 5),
             row("AMB-CR", "Producto CR", 30, 1),
             row("AMB-PDQ", "Producto PDQ", 30, 1),
         ]
         conversions = [
-            {"origen": "AMB-CR", "destino": "AMB-L", "cantidad_origen": 1, "cantidad_destino": 1, "prioridad": None},
-            {"origen": "AMB-PDQ", "destino": "AMB-L", "cantidad_origen": 1, "cantidad_destino": 1, "prioridad": None},
+            {"origen": "AMB-CR", "destino": "AMB-L", "cantidad_origen": 1, "cantidad_destino": 1, "costo_total_unitario": 20, "costo_completo": True},
+            {"origen": "AMB-PDQ", "destino": "AMB-L", "cantidad_origen": 1, "cantidad_destino": 1, "costo_total_unitario": 30, "costo_completo": True},
         ]
         result = calcular_compra_proyectada(
             pd.DataFrame(rows), family(rows, conversions, family_id=2)
@@ -232,7 +232,7 @@ class ProjectedPurchaseTests(unittest.TestCase):
         self.assertEqual(pdq["maquila_destinada_4_meses"], 0)
         self.assertEqual(lineal["ambiguedad_maquila"], "")
 
-    def test_lineal_is_covered_before_cr_own_demand(self):
+    def test_equal_demand_consumes_own_stock_before_lending(self):
         rows = [
             row("FIRST-L", "Producto", 0, 5),
             row("FIRST-CR", "Producto CR", 7, 5),
@@ -249,9 +249,9 @@ class ProjectedPurchaseTests(unittest.TestCase):
             meses_espera=1,
         ).set_index("codigo_femaco")
 
-        self.assertEqual(result.loc["FIRST-L", "maquila_recibida_4_meses"], 5)
-        self.assertEqual(result.loc["FIRST-L", "deficit_espera_4_meses"], 0)
-        self.assertEqual(result.loc["FIRST-CR", "deficit_espera_4_meses"], 3)
+        self.assertEqual(result.loc["FIRST-CR", "deficit_espera_4_meses"], 0)
+        self.assertEqual(result.loc["FIRST-L", "maquila_recibida_4_meses"], 2)
+        self.assertEqual(result.loc["FIRST-L", "deficit_espera_4_meses"], 3)
 
     def test_missing_recipe_ratio_defaults_to_one_to_one(self):
         rows = [
@@ -273,15 +273,15 @@ class ProjectedPurchaseTests(unittest.TestCase):
         self.assertEqual(result.loc["RATIO-L", "maquila_recibida_4_meses"], 4)
         self.assertEqual(result.loc["RATIO-CR", "maquila_destinada_4_meses"], 4)
 
-    def test_configured_priority_can_choose_pdq_before_cr(self):
+    def test_old_configured_priority_is_ignored_and_lower_cost_wins(self):
         rows = [
             row("CUSTOM-L", "Producto", 0, 5, priority=1),
             row("CUSTOM-CR", "Producto CR", 10, 0, priority=3),
             row("CUSTOM-PDQ", "Producto PDQ", 10, 0, priority=2),
         ]
         conversions = [
-            {"origen": "CUSTOM-CR", "destino": "CUSTOM-L"},
-            {"origen": "CUSTOM-PDQ", "destino": "CUSTOM-L"},
+            {"origen": "CUSTOM-CR", "destino": "CUSTOM-L", "costo_total_unitario": 30, "costo_completo": True},
+            {"origen": "CUSTOM-PDQ", "destino": "CUSTOM-L", "costo_total_unitario": 10, "costo_completo": True},
         ]
         result = calcular_compra_proyectada(
             pd.DataFrame(rows),
@@ -291,6 +291,28 @@ class ProjectedPurchaseTests(unittest.TestCase):
 
         self.assertEqual(result.loc["CUSTOM-PDQ", "maquila_destinada_4_meses"], 5)
         self.assertEqual(result.loc["CUSTOM-CR", "maquila_destinada_4_meses"], 0)
+
+    def test_highest_demand_is_served_regardless_of_format(self):
+        rows = [
+            row("DEMAND-L", "Producto", 20, 1),
+            row("DEMAND-CR", "Producto CR", 0, 10),
+        ]
+        conversions = [{
+            "origen": "DEMAND-L",
+            "destino": "DEMAND-CR",
+            "cantidad_origen": 1,
+            "cantidad_destino": 1,
+            "costo_total_unitario": 15,
+            "costo_completo": True,
+        }]
+
+        result = calcular_compra_proyectada(
+            pd.DataFrame(rows), family(rows, conversions, family_id=24), meses_espera=1
+        ).set_index("codigo_femaco")
+
+        self.assertEqual(result.loc["DEMAND-CR", "maquila_recibida_4_meses"], 10)
+        self.assertEqual(result.loc["DEMAND-CR", "deficit_espera_4_meses"], 0)
+        self.assertEqual(result.loc["DEMAND-L", "maquila_destinada_4_meses"], 10)
 
     def test_four_formats_generate_four_purchases_and_family_summary(self):
         rows = [

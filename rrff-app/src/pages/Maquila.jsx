@@ -207,7 +207,6 @@ export default function FamiliasReemplazo() {
           codigo_femaco: m.codigo_femaco || m.sku_componente || '',
           nombre_componente: m.nombre_componente || m.nombre_producto || '',
           cantidad_por_unidad: m.cantidad_por_unidad != null ? m.cantidad_por_unidad : 1.0,
-          prioridad_planificacion: m.prioridad_planificacion != null ? m.prioridad_planificacion : '',
           costo_unitario: m.costo_unitario != null ? Number(m.costo_unitario) : 0,
           tipo_componente: m.tipo_componente || 'PRODUCTO',
           unidad_medida: m.unidad_medida || 'UN',
@@ -295,9 +294,6 @@ export default function FamiliasReemplazo() {
           ...m,
           codigo_femaco: m.codigo_femaco.trim().toUpperCase(),
           cantidad_por_unidad: Number(m.cantidad_por_unidad) || 1.0,
-          prioridad_planificacion: m.tipo_componente === 'PRODUCTO' && Number(m.prioridad_planificacion) > 0
-            ? Number(m.prioridad_planificacion)
-            : null,
           costo_unitario: Number(m.costo_unitario) || 0
         })),
         tiempos: formData.tiempos.filter(t => t.tiempo_minutos !== '' && Number(t.tiempo_minutos) > 0).map(t => ({
@@ -345,7 +341,6 @@ export default function FamiliasReemplazo() {
           codigo_femaco: defaultCodigo,
           nombre_componente: defaultNombre,
           cantidad_por_unidad: 1.0,
-          prioridad_planificacion: '',
           costo_unitario: defaultCosto,
           tipo_componente: tipo,
           unidad_medida: defaultUm,
@@ -369,7 +364,6 @@ export default function FamiliasReemplazo() {
     // Si cambia de tipo
     if (field === 'tipo_componente') {
       if (val === 'MATERIAL') {
-        newMembers[idx].prioridad_planificacion = '';
         const mat = materialesMaquila.find(x => x.sku === newMembers[idx].codigo_femaco) || materialesMaquila[0];
         if (mat) {
           newMembers[idx].codigo_femaco = mat.sku;
@@ -728,11 +722,15 @@ export default function FamiliasReemplazo() {
                               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.8rem' }}>
                                 <tbody>
                                   {item.hermanos_disponibles.map(h => (
-                                    <tr key={h.sku} style={{ borderBottom: '1px solid #e2e8f0' }}>
-                                      <td style={{ padding: '5px 0', fontWeight: 700, fontFamily: 'monospace' }}>{h.sku}</td>
+                                    <tr key={h.sku} style={{ borderBottom: '1px solid #e2e8f0', background: h.es_origen_elegido ? '#ecfdf5' : 'inherit' }}>
+                                      <td style={{ padding: '5px 0', fontWeight: 700, fontFamily: 'monospace' }}>
+                                        {h.es_origen_elegido && <span title="Origen elegido por menor costo">✓ </span>}{h.sku}
+                                      </td>
                                       <td style={{ padding: '5px 4px', color: '#64748b' }}>Stock: {h.stock_actual}</td>
                                       <td style={{ padding: '5px 0', textAlign: 'right', fontWeight: 700, color: h.unidades_producibles > 0 ? '#15803d' : '#94a3b8' }}>
-                                        rinde {h.unidades_producibles} uds
+                                        {h.costo_completo
+                                          ? `$${Number(h.costo_conversion_unitario || 0).toLocaleString('es-CL')}/ud`
+                                          : 'Costo pendiente'} · rinde {h.unidades_producibles}
                                       </td>
                                     </tr>
                                   ))}
@@ -775,6 +773,7 @@ export default function FamiliasReemplazo() {
                           {item.max_producible > 0 && (
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#f1f5f9', padding: '10px 14px', borderRadius: '6px', flexWrap: 'wrap', gap: '10px', fontSize: '0.84rem' }}>
                               <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
+                                <span>Productos Origen: <b>${Math.round(item.costeo_lote.costo_productos_origen || 0).toLocaleString('es-CL')}</b></span>
                                 <span>Costo Insumos: <b>${Math.round(item.costeo_lote.costo_insumos).toLocaleString('es-CL')}</b></span>
                                 <span>Mano de Obra: <b>${Math.round(item.costeo_lote.costo_mano_obra).toLocaleString('es-CL')}</b></span>
                                 <span style={{ color: '#16a34a' }}>Costo Total Lote: <b>${Math.round(item.costeo_lote.costo_total).toLocaleString('es-CL')}</b> (${item.costeo_lote.costo_unitario_maquila}/ud)</span>
@@ -1052,7 +1051,7 @@ export default function FamiliasReemplazo() {
                           costo_hora: '',
                           costo_maquila_estimado: 0,
                           miembros: [
-                            { codigo_femaco: '', nombre_componente: '', cantidad_por_unidad: 1.0, prioridad_planificacion: '', costo_unitario: 0, tipo_componente: 'PRODUCTO', unidad_medida: 'UN', no_transformable: false, observacion: '' }
+                            { codigo_femaco: '', nombre_componente: '', cantidad_por_unidad: 1.0, costo_unitario: 0, tipo_componente: 'PRODUCTO', unidad_medida: 'UN', no_transformable: false, observacion: '' }
                           ],
                           tiempos: []
                         });
@@ -1516,7 +1515,7 @@ export default function FamiliasReemplazo() {
                       <strong>ℹ️ Cómo funciona la proporción y costos:</strong> Especifica cuántas unidades se requieren de cada componente para obtener <b>1 unidad terminada</b> e indica su costo por unidad.<br/>
                       <em>Ejemplo:</em> Para hacer 1 unidad del Producto B se requieren <b>3 unidades</b> del Producto A, <b>1</b> Etiqueta XXXXX y <b>2</b> Mangas de celofán.
                       <span style={{ display: 'block', marginTop: '6px', color: '#0369a1', fontWeight: 600 }}>
-                        Prioridad de cobertura: vac&iacute;a usa autom&aacute;ticamente 1 LINEAL, 2 CR y 3 MB/PDQ. Un n&uacute;mero menor se atiende primero y los muebles s&oacute;lo se desarman si los formatos anteriores no alcanzan.
+                        El sistema atiende primero el producto con mayor demanda y compara el costo completo de cada origen disponible para elegir la conversi&oacute;n m&aacute;s econ&oacute;mica.
                       </span>
                       <span style={{ display: 'block', marginTop: '6px', color: '#b45309', fontWeight: 600 }}>
                         🏷️ <b>Materiales e Insumos:</b> Se seleccionan del catálogo creado en el módulo <a href="#/materiales-maquila" style={{ color: '#0284c7', textDecoration: 'underline' }}>Materiales Maquila</a>, donde también puedes subir el Excel de inventario con costos (columnas <code>sku</code>, <code>descripcion</code>, <code>categoria</code>, <code>unidades</code> y <code>costo</code>).
@@ -1530,7 +1529,6 @@ export default function FamiliasReemplazo() {
                             <th style={{ padding: '10px 12px', width: '220px' }}>Código Interno / Material *</th>
                             <th style={{ padding: '10px 12px' }}>Descripción / Insumo y Stock</th>
                             <th style={{ padding: '10px 12px', width: '110px', textAlign: 'center' }}>Proporción *</th>
-                            <th style={{ padding: '10px 12px', width: '105px', textAlign: 'center' }}>Prioridad compra</th>
                             <th style={{ padding: '10px 12px', width: '80px', textAlign: 'center' }}>Unidad</th>
                             <th style={{ padding: '10px 12px', width: '120px', textAlign: 'center' }}>Costo Unit. ($)</th>
                             <th style={{ padding: '10px 12px', width: '110px', textAlign: 'right' }}>Subtotal ($)</th>
@@ -1675,24 +1673,6 @@ export default function FamiliasReemplazo() {
                                       required
                                     />
                                   </div>
-                                </td>
-
-                                {/* Prioridad de cobertura */}
-                                <td style={{ padding: '8px 10px', textAlign: 'center' }}>
-                                  {!isMaterial ? (
-                                    <input
-                                      type="number"
-                                      min="1"
-                                      step="1"
-                                      value={m.prioridad_planificacion ?? ''}
-                                      onChange={e => updateMiembro(i, 'prioridad_planificacion', e.target.value)}
-                                      style={{ width: '70px', padding: '6px', textAlign: 'center', borderRadius: '4px', border: '1.5px solid #8b5cf6', fontWeight: 800, color: '#6d28d9' }}
-                                      placeholder="Auto"
-                                      title={'Menor n\u00famero = se cubre primero. Vac\u00edo usa LINEAL 1, CR 2, MB/PDQ 3.'}
-                                    />
-                                  ) : (
-                                    <span style={{ fontSize: '0.75rem', color: '#94a3b8' }}>No aplica</span>
-                                  )}
                                 </td>
 
                                 {/* Unidad de Medida */}

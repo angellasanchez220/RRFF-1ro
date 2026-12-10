@@ -178,7 +178,7 @@ export default function SkuDetailModal({ skuData, onClose, allProducts = [] }) {
             </table>
             {ambiguedad_maquila && (
               <div style={{ marginTop: 10, padding: 8, background: '#fff7ed', color: '#9a3412', borderRadius: 4, fontSize: '0.8rem' }}>
-                <b>Prioridad de maquila pendiente:</b> {ambiguedad_maquila}
+                <b>Definición de maquila pendiente:</b> {ambiguedad_maquila}
               </div>
             )}
             <div style={{ marginTop: '20px', background: '#e8f5e9', padding: '15px', borderRadius: '6px', border: '1px solid #c8e6c9', textAlign: 'center' }}>

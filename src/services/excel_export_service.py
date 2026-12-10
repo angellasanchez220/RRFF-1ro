@@ -495,8 +495,8 @@ def _texto_calculo_familia_cr(data: dict) -> str:
     ambiguity = data.get("ambiguedad_maquila") or "Sin ambig\u00fcedades"
     return (
         f"Familia: {data.get('nombre_familia') or '-'}\n"
-        f"Prioridad aplicada: {priority} (base: LINEAL 1, CR 2, MB/PDQ 3)\n"
-        "Orden: cubrir LINEAL, luego CR y al final MB/PDQ; los muebles se desarman s\u00f3lo si hace falta.\n"
+        f"Orden por demanda: {priority} (1 = mayor demanda familiar)\n"
+        "Criterio: cubrir primero la mayor demanda y elegir el origen disponible de menor costo total.\n"
         f"Stock actual CR: {data.get('inv_u', 0)} uds\n"
         f"Ventas 4 semanas CR: {data.get('tot4s', 0)} uds\n"
         f"4 semanas mensualizadas (30 días): {data.get('ritmo_4_semanas_30d', 0):.1f} uds/mes\n"

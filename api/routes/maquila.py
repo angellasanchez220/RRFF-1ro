@@ -28,18 +28,6 @@ def _codigo_miembro(miembro):
     return str(miembro.get("codigo_femaco") or miembro.get("sku") or "").strip().upper()
 
 
-def _prioridad_miembro(miembro):
-    """Prioridad opcional; vacía deja que el planner aplique LINEAL/CR/MB-PDQ."""
-    value = miembro.get("prioridad_planificacion")
-    if value is None or str(value).strip() == "":
-        return None
-    try:
-        priority = int(value)
-        return priority if priority > 0 else None
-    except (TypeError, ValueError):
-        return None
-
-
 def _check_descontinuados(conn, codigos):
     if not codigos:
         return
@@ -134,7 +122,6 @@ def _parse_maquila_excel(contents: bytes) -> list[dict]:
         "NOMBRE_COMPONENTE": {"NOMBRE_COMPONENTE", "NOMBRE_PRODUCTO", "DESCRIPCION"},
         "CANTIDAD_POR_UNIDAD": {"CANTIDAD_POR_UNIDAD", "CANTIDAD", "FACTOR"},
         "NO_TRANSFORMABLE": {"NO_TRANSFORMABLE", "NO_MAQUILABLE"},
-        "PRIORIDAD_PLANIFICACION": {"PRIORIDAD_PLANIFICACION", "PRIORIDAD"},
         "UNIDAD_MEDIDA": {"UNIDAD_MEDIDA", "UM", "UNIDAD"},
         "COSTO_UNITARIO": {"COSTO_UNITARIO", "COSTO"},
         "OBSERVACION": {"OBSERVACION", "OBSERVACIONES", "NOTA"},
@@ -187,14 +174,6 @@ def _parse_maquila_excel(contents: bytes) -> list[dict]:
             if component_type == "INSUMO":
                 component_type = "MATERIAL"
 
-            priority = None
-            if resolved["PRIORIDAD_PLANIFICACION"]:
-                raw_priority = row.get(resolved["PRIORIDAD_PLANIFICACION"])
-                if raw_priority is not None and not pd.isna(raw_priority) and _excel_text(raw_priority):
-                    priority = int(float(raw_priority))
-                    if priority <= 0:
-                        priority = None
-
             group = groups.setdefault(key, {
                 "id": family_id,
                 "nombre_familia": family_name,
@@ -245,7 +224,6 @@ def _parse_maquila_excel(contents: bytes) -> list[dict]:
                     row.get(resolved["NO_TRANSFORMABLE"]) if resolved["NO_TRANSFORMABLE"] else None,
                     False,
                 ),
-                "prioridad_planificacion": priority if component_type == "PRODUCTO" else None,
                 "unidad_medida": _excel_text(
                     row.get(resolved["UNIDAD_MEDIDA"]) if resolved["UNIDAD_MEDIDA"] else None,
                     "UN",
@@ -315,12 +293,12 @@ def _build_maquila_template() -> io.BytesIO:
         "TIEMPO_BASE_1P_MIN", "UNIDADES_BASE_TIEMPO", "COSTO_HORA",
         "COSTO_MAQUILA_ESTIMADO", "CODIGO_O_SKU", "TIPO_COMPONENTE",
         "NOMBRE_COMPONENTE", "CANTIDAD_POR_UNIDAD", "NO_TRANSFORMABLE",
-        "PRIORIDAD_PLANIFICACION", "UNIDAD_MEDIDA", "COSTO_UNITARIO", "OBSERVACION",
+        "UNIDAD_MEDIDA", "COSTO_UNITARIO", "OBSERVACION",
     ]
     sample = pd.DataFrame([
-        [None, "Familia ejemplo", "SI", "", 30, 100, 5000, 0, "SKU-0001", "PRODUCTO", "", 1, "NO", 1, "UN", 0, "Acepta SKU o código FEMACO"],
-        [None, "Familia ejemplo", "SI", "", 30, 100, 5000, 0, "COD-FEMACO-2", "PRODUCTO", "", 1, "NO", 2, "UN", 0, "Segundo integrante"],
-        [None, "Familia ejemplo", "SI", "", 30, 100, 5000, 0, "ETIQ-EJEMPLO", "MATERIAL", "Etiqueta", 1, "NO", None, "UN", 10, "Debe existir en Materiales Maquila"],
+        [None, "Familia ejemplo", "SI", "", 30, 100, 5000, 0, "SKU-0001", "PRODUCTO", "", 1, "NO", "UN", 0, "Acepta SKU o código FEMACO"],
+        [None, "Familia ejemplo", "SI", "", 30, 100, 5000, 0, "COD-FEMACO-2", "PRODUCTO", "", 1, "NO", "UN", 0, "Segundo integrante"],
+        [None, "Familia ejemplo", "SI", "", 30, 100, 5000, 0, "ETIQ-EJEMPLO", "MATERIAL", "Etiqueta", 1, "NO", "UN", 10, "Debe existir en Materiales Maquila"],
     ], columns=columns)
     instructions = pd.DataFrame({
         "INSTRUCCIONES": [
@@ -330,6 +308,7 @@ def _build_maquila_template() -> io.BytesIO:
             "ID_FAMILIA es opcional. Si viene informado, actualiza esa familia; si no, se busca por nombre exacto.",
             "Al actualizar una familia se reemplaza su composición, pero se conservan sus pruebas de tiempo.",
             "ACTIVA y NO_TRANSFORMABLE aceptan SI o NO.",
+            "La cobertura se ordena por mayor demanda y cada origen se elige por menor costo total de conversión.",
         ]
     })
     output = io.BytesIO()
@@ -516,12 +495,11 @@ async def import_maquila_excel(
                         INSERT INTO receta_maquila_componentes (
                             receta_id, sku_componente, cantidad_por_unidad,
                             no_transformable, tipo_componente, nombre_componente,
-                            unidad_medida, costo_unitario, observacion,
-                            prioridad_planificacion
+                            unidad_medida, costo_unitario, observacion
                         ) VALUES (
                             :family_id, :code, :quantity, :not_transformable,
                             :component_type, :component_name, :unit, :unit_cost,
-                            :observation, :priority
+                            :observation
                         )
                     """), {
                         "family_id": family_id, "code": member["codigo"],
@@ -531,7 +509,6 @@ async def import_maquila_excel(
                         "component_name": member["nombre_componente"] or member["nombre"],
                         "unit": member["unidad_medida"], "unit_cost": member["costo_unitario"],
                         "observation": member["observacion"],
-                        "priority": member["prioridad_planificacion"],
                     })
                     imported_components += 1
     except ValueError as exc:
@@ -566,7 +543,6 @@ def get_receta(receta_id: int):
                     COALESCE(NULLIF(TRIM(c.nombre_componente), ''), NULLIF(TRIM(p.nombre_producto), ''), c.sku_componente) AS nombre_producto,
                     COALESCE(NULLIF(TRIM(c.nombre_componente), ''), NULLIF(TRIM(p.nombre_producto), ''), '') AS nombre_componente,
                     COALESCE(c.cantidad_por_unidad, 1.0) AS cantidad_por_unidad,
-                    c.prioridad_planificacion,
                     COALESCE(c.tipo_componente, 'PRODUCTO') AS tipo_componente,
                     COALESCE(c.unidad_medida, 'UN') AS unidad_medida,
                     COALESCE(c.costo_unitario, 0) AS costo_unitario,
@@ -608,11 +584,6 @@ def get_receta(receta_id: int):
             for c in comps:
                 c['no_transformable'] = bool(c['no_transformable'])
                 c['cantidad_por_unidad'] = float(c['cantidad_por_unidad'])
-                c['prioridad_planificacion'] = (
-                    int(c['prioridad_planificacion'])
-                    if c.get('prioridad_planificacion') is not None
-                    else None
-                )
                 c['costo_unitario'] = float(c.get('costo_unitario') or 0)
                 
             receta_dict['miembros'] = comps
@@ -728,17 +699,15 @@ def create_receta(body: dict = Body(...), authorization: str = Header(None)):
                 um = str(m.get("unidad_medida") or "UN").strip()
                 obs = str(m.get("observacion") or "").strip()
                 nt = bool(m.get("no_transformable", False))
-                prioridad = _prioridad_miembro(m) if tipo == "PRODUCTO" else None
-
                 conn.execute(text("""
                     INSERT INTO receta_maquila_componentes (
                         receta_id, sku_componente, cantidad_por_unidad, no_transformable,
                         tipo_componente, nombre_componente, unidad_medida, costo_unitario,
-                        observacion, prioridad_planificacion
+                        observacion
                     )
                     VALUES (
                         :rid, :skuc, :qty, :nt, :tipo, :nombre, :um, :costou,
-                        :obs, :prioridad
+                        :obs
                     )
                 """), {
                     "rid": receta_id, 
@@ -750,7 +719,6 @@ def create_receta(body: dict = Body(...), authorization: str = Header(None)):
                     "um": um,
                     "costou": costo_u,
                     "obs": obs,
-                    "prioridad": prioridad,
                 })
 
             for t in tiempos:
@@ -881,17 +849,15 @@ def update_receta(receta_id: int, body: dict = Body(...), authorization: str = H
                 um = str(m.get("unidad_medida") or "UN").strip()
                 obs = str(m.get("observacion") or "").strip()
                 nt = bool(m.get("no_transformable", False))
-                prioridad = _prioridad_miembro(m) if tipo == "PRODUCTO" else None
-
                 conn.execute(text("""
                     INSERT INTO receta_maquila_componentes (
                         receta_id, sku_componente, cantidad_por_unidad, no_transformable,
                         tipo_componente, nombre_componente, unidad_medida, costo_unitario,
-                        observacion, prioridad_planificacion
+                        observacion
                     )
                     VALUES (
                         :rid, :skuc, :qty, :nt, :tipo, :nombre, :um, :costou,
-                        :obs, :prioridad
+                        :obs
                     )
                 """), {
                     "rid": receta_id, 
@@ -903,7 +869,6 @@ def update_receta(receta_id: int, body: dict = Body(...), authorization: str = H
                     "um": um,
                     "costou": costo_u,
                     "obs": obs,
-                    "prioridad": prioridad,
                 })
 
             # Sincronizar tiempos
@@ -1020,7 +985,10 @@ def _calcular_distribucion_homogenea_data(conn):
         SELECT r.id AS familia_id,
                COALESCE(NULLIF(TRIM(r.descripcion), ''), r.sku_maquilable) AS nombre_familia,
                c.sku_componente,
-               COALESCE(c.no_transformable, FALSE) AS no_transformable
+               COALESCE(c.no_transformable, FALSE) AS no_transformable,
+               COALESCE(c.cantidad_por_unidad, 1) AS cantidad_por_unidad,
+               COALESCE(c.costo_unitario, 0) AS costo_origen_unitario,
+               COALESCE(r.costo_maquila_estimado, 0) AS costo_maquila_unitario
         FROM recetas_maquila r
         JOIN receta_maquila_componentes c ON c.receta_id = r.id
         WHERE r.activa = TRUE AND COALESCE(c.tipo_componente, 'PRODUCTO') = 'PRODUCTO'
@@ -1039,7 +1007,8 @@ def _calcular_distribucion_homogenea_data(conn):
                COALESCE(s.sug_ritmo_futuro, s.sug_ritmo_mensual, 0) AS ritmo_demanda,
                COALESCE(s.sug_target_uds, 0) AS target_uds,
                COALESCE(sugerencia_compra_inmediata_uds, 0) AS sug_compra_inmediata,
-               COALESCE(s.ump, 1) AS ump
+               COALESCE(s.ump, 1) AS ump,
+               COALESCE(p.costo_compra, 0) AS costo_compra
         FROM planificacion_sop s
         LEFT JOIN dim_productos p ON (s.sku IS NOT NULL AND s.sku = p.sku) OR (s.codigo_femaco IS NOT NULL AND s.codigo_femaco = p.codigo_femaco)
     """), conn)
@@ -1077,7 +1046,8 @@ def _calcular_distribucion_homogenea_data(conn):
             "ritmo_demanda": 0,
             "target_uds": 0,
             "sug_compra_inmediata": 0,
-            "ump": 1
+            "ump": 1,
+            "costo_compra": 0
         }
 
         estado_raw = str(sop_data.get("estado", "")).strip().upper()
@@ -1088,6 +1058,13 @@ def _calcular_distribucion_homogenea_data(conn):
             "sku": sop_data.get("sku", cod),
             "nombre_producto": sop_data.get("nombre_producto", "Desconocido"),
             "no_transformable": nt,
+            "cantidad_por_unidad": max(0.0001, float(row.get("cantidad_por_unidad") or 1)),
+            "costo_origen_unitario": float(
+                row.get("costo_origen_unitario")
+                or sop_data.get("costo_compra")
+                or 0
+            ),
+            "costo_maquila_unitario": float(row.get("costo_maquila_unitario") or 0),
             "estado": estado_raw or "ACTIVOS",
             "es_descontinuado": is_descontinuado,
             "stock_act": float(sop_data.get("stock_act", 0)),
@@ -1115,106 +1092,105 @@ def _calcular_distribucion_homogenea_data(conn):
         deficit_neto_familia = max(0.0, total_demanda_familia - total_stock_familia)
         superavit_neto_familia = max(0.0, total_stock_familia - total_demanda_familia)
 
-        # Regla de negocio:
-        # "Siempre a no ser que el artículo que cede esté descontinuado, en ese caso cede todo"
-        descontinuados = [m for m in transformables if m.get("es_descontinuado")]
-        activos = [m for m in transformables if not m.get("es_descontinuado")]
-        
-        stock_cedido_descontinuados = sum(m["stock_total"] for m in descontinuados)
+        # Nueva regla: atender primero la mayor demanda y escoger, para cada
+        # faltante, el origen disponible con menor costo total de conversión.
+        remaining = {m["codigo_femaco"]: m["stock_total"] for m in transformables}
+        transfers = {m["codigo_femaco"]: 0.0 for m in transformables}
         asignaciones = {}
-        
-        # 1. Los descontinuados ceden el 100% de su stock a los hermanos activos para liquidación
-        for d in descontinuados:
-            asignaciones[d["codigo_femaco"]] = {
-                "stock_asignado": 0.0,
-                "saldo_transf": -d["stock_total"],
-                "cobertura": 100.0 if d["demanda"] == 0 else 0.0,
-                "compra": 0,
-                "cubierto": True,
-                "obs": "Descontinuado: cede 100% de stock a hermanos activos para liquidación"
+
+        ordered_targets = sorted(
+            [m for m in transformables if not m.get("es_descontinuado")],
+            key=lambda m: (-m["demanda"], m["codigo_femaco"]),
+        )
+        for demand_order, target in enumerate(ordered_targets, start=1):
+            target_code = target["codigo_femaco"]
+            demand = target["demanda"]
+            own_used = min(remaining[target_code], demand)
+            remaining[target_code] -= own_used
+            covered = own_used
+            shortage = max(demand - covered, 0.0)
+            chosen_sources = []
+
+            candidates = []
+            for source in transformables:
+                source_code = source["codigo_femaco"]
+                if source_code == target_code or remaining[source_code] <= 0:
+                    continue
+                origin_qty = source["cantidad_por_unidad"]
+                unit_cost = (
+                    origin_qty * source["costo_origen_unitario"]
+                    + source["costo_maquila_unitario"]
+                )
+                candidates.append((source["costo_origen_unitario"] <= 0, unit_cost, source_code, source))
+
+            for cost_missing, unit_cost, source_code, source in sorted(candidates):
+                if shortage <= 1e-9:
+                    break
+                origin_qty = source["cantidad_por_unidad"]
+                max_batches = math.floor((remaining[source_code] + 1e-9) / origin_qty)
+                needed_batches = math.ceil(shortage)
+                batches = min(max_batches, needed_batches)
+                if batches <= 0:
+                    continue
+                consumed = batches * origin_qty
+                produced = float(batches)
+                used = min(produced, shortage)
+                remaining[source_code] -= consumed
+                remaining[target_code] += max(produced - used, 0.0)
+                transfers[source_code] -= consumed
+                transfers[target_code] += used
+                covered += used
+                shortage -= used
+                cost_label = "costo pendiente" if cost_missing else f"${unit_cost:,.2f}/ud"
+                chosen_sources.append(f"{source_code} ({cost_label})")
+
+            purchase = math.ceil(shortage / target["ump"]) * target["ump"] if shortage > 0 else 0
+            coverage = round((covered / demand * 100) if demand > 0 else 100.0, 1)
+            source_text = ", ".join(chosen_sources) if chosen_sources else "stock propio"
+            asignaciones[target_code] = {
+                "stock_asignado": round(covered, 1),
+                "saldo_transf": round(transfers[target_code], 1),
+                "cobertura": coverage,
+                "compra": int(purchase),
+                "cubierto": shortage <= 1e-9,
+                "obs": (
+                    f"Orden de demanda #{demand_order}; fuentes elegidas por costo: {source_text}"
+                    if shortage <= 1e-9
+                    else f"Orden de demanda #{demand_order}; faltan {round(shortage, 1)} uds y requiere comprar {int(purchase)}"
+                ),
             }
 
-        # 2. Distribución entre miembros activos
-        activos_con_demanda = [a for a in activos if a["demanda"] > 0]
-        activos_sin_demanda = [a for a in activos if a["demanda"] == 0]
-
-        if not activos_con_demanda:
-            # Caso donde ningún activo tiene demanda proyectada: conservan su stock
-            for a in activos:
-                asignaciones[a["codigo_femaco"]] = {
-                    "stock_asignado": a["stock_total"],
-                    "saldo_transf": 0.0,
+        for source in transformables:
+            code = source["codigo_femaco"]
+            if code not in asignaciones:
+                asignaciones[code] = {
+                    "stock_asignado": round(remaining[code], 1),
+                    "saldo_transf": round(transfers[code], 1),
                     "cobertura": 100.0,
                     "compra": 0,
                     "cubierto": True,
-                    "obs": "Activo sin demanda proyectada: conserva su stock"
-                }
-        else:
-            # Hay activos con demanda proyectada
-            # ¿Cuánto déficit tienen los activos con demanda para llegar a su 100%?
-            deficit_necesario_activos = sum(max(0.0, a["demanda"] - a["stock_total"]) for a in activos_con_demanda)
-            
-            # Se cubre primero con el stock de los descontinuados
-            deficit_restante_por_cubrir = max(0.0, deficit_necesario_activos - stock_cedido_descontinuados)
-            
-            # Si aún falta para cubrir el déficit de los activos, los activos sin demanda ceden SOLO LO NECESARIO
-            stock_activos_sin_demanda = sum(a["stock_total"] for a in activos_sin_demanda)
-            aporte_activos_sin_demanda = min(stock_activos_sin_demanda, deficit_restante_por_cubrir)
-            
-            # Asignar a activos sin demanda (solo ceden lo estrictamente necesario y conservan el resto de resguardo)
-            for a in activos_sin_demanda:
-                if stock_activos_sin_demanda > 0 and aporte_activos_sin_demanda > 0:
-                    cede = aporte_activos_sin_demanda * (a["stock_total"] / stock_activos_sin_demanda)
-                else:
-                    cede = 0.0
-                stock_conserva = a["stock_total"] - cede
-                asignaciones[a["codigo_femaco"]] = {
-                    "stock_asignado": round(stock_conserva, 1),
-                    "saldo_transf": round(-cede, 1),
-                    "cobertura": 100.0,
-                    "compra": 0,
-                    "cubierto": True,
-                    "obs": f"Activo sin demanda: cede {round(cede, 1)} uds necesarias y conserva {round(stock_conserva, 1)} uds de resguardo" if cede > 0 else "Activo sin demanda: conserva 100% de su stock"
+                    "obs": "Sin demanda; disponible como origen según costo",
                 }
 
-            # Stock disponible final para los activos con demanda
-            stock_para_activos_con_demanda = sum(a["stock_total"] for a in activos_con_demanda) + stock_cedido_descontinuados + aporte_activos_sin_demanda
-            demanda_activos_con_demanda = sum(a["demanda"] for a in activos_con_demanda)
-            
-            alcanza_activos_con_demanda = stock_para_activos_con_demanda >= demanda_activos_con_demanda
-            
-            if alcanza_activos_con_demanda:
-                # Caso de cobertura completa o superávit:
-                # Reparto homogéneo proporcional a la demanda para que se acaben en simultáneo
-                ratio_cob = stock_para_activos_con_demanda / demanda_activos_con_demanda
-                for a in activos_con_demanda:
-                    stock_asig = a["demanda"] * ratio_cob
-                    saldo = stock_asig - a["stock_total"]
-                    asignaciones[a["codigo_femaco"]] = {
-                        "stock_asignado": round(stock_asig, 1),
-                        "saldo_transf": round(saldo, 1),
-                        "cobertura": 100.0,
-                        "compra": 0,
-                        "cubierto": True,
-                        "obs": "Cubierto 100% por stock familiar (Maquila)"
-                    }
-            else:
-                # Caso de déficit familiar: reparto homogéneo proporcional
-                ratio_cob = stock_para_activos_con_demanda / demanda_activos_con_demanda if demanda_activos_con_demanda > 0 else 0
-                for a in activos_con_demanda:
-                    stock_asig = a["demanda"] * ratio_cob
-                    saldo = stock_asig - a["stock_total"]
-                    falta = max(0.0, a["demanda"] - stock_asig)
-                    compra = math.ceil(falta / a["ump"]) * a["ump"] if falta > 0 else 0
-                    cob_pct = round((stock_asig / a["demanda"] * 100) if a["demanda"] > 0 else 100.0, 1)
-                    asignaciones[a["codigo_femaco"]] = {
-                        "stock_asignado": round(stock_asig, 1),
-                        "saldo_transf": round(saldo, 1),
-                        "cobertura": cob_pct,
-                        "compra": int(compra),
-                        "cubierto": False,
-                        "obs": f"Déficit familiar: se distribuye stock disponible (cobertura {cob_pct}%) y requiere comprar {int(compra)} uds"
-                    }
+        for code, assignment in asignaciones.items():
+            assignment["saldo_transf"] = round(transfers.get(code, 0.0), 1)
+            member = next((m for m in transformables if m["codigo_femaco"] == code), None)
+            if member and member["demanda"] <= 0:
+                assignment["stock_asignado"] = round(remaining.get(code, 0.0), 1)
+                assignment["obs"] = (
+                    "Sin demanda; cedió stock según costo y conserva el remanente"
+                    if transfers.get(code, 0.0) < 0
+                    else "Sin demanda; conserva su stock disponible"
+                )
+
+        total_covered = sum(min(a["stock_asignado"], m["demanda"]) for m in transformables for a in [asignaciones[m["codigo_femaco"]]])
+        deficit_neto_familia = sum(
+            max(m["demanda"] - asignaciones[m["codigo_femaco"]]["stock_asignado"], 0.0)
+            for m in transformables
+        )
+        superavit_neto_familia = sum(max(value, 0.0) for value in remaining.values())
+        cubre_total = deficit_neto_familia <= 0
+        cobertura_pct = (total_covered / total_demanda_familia * 100.0) if total_demanda_familia > 0 else 100.0
 
         miembros_procesados = []
         for m in miembros:
@@ -1349,22 +1325,28 @@ def simular_maquila(sku: Optional[str] = None):
     with engine.connect() as conn:
         # 1. Cargar stock de SOP
         df_sop = pd.read_sql(text("""
-            SELECT sku, codigo_femaco, nombre_producto, stock_act 
-            FROM planificacion_sop
+            SELECT s.sku, s.codigo_femaco, s.nombre_producto, s.stock_act,
+                   COALESCE(d.costo_compra, 0) AS costo_compra
+            FROM planificacion_sop s
+            LEFT JOIN dim_productos d ON d.sku = s.sku
         """), conn)
         sop_stock = {}
         sop_nombres = {}
+        sop_costos = {}
         for _, r in df_sop.iterrows():
             s = str(r["sku"] or "").strip().upper()
             f = str(r["codigo_femaco"] or "").strip().upper()
             stk = float(r["stock_act"] or 0)
             nom = str(r["nombre_producto"] or "")
+            cost = float(r["costo_compra"] or 0)
             if s:
                 sop_stock[s] = stk
                 sop_nombres[s] = nom
+                sop_costos[s] = cost
             if f:
                 sop_stock[f] = stk
                 sop_nombres[f] = nom
+                sop_costos[f] = cost
 
         # 2. Cargar stock de Materiales Maquila
         df_mat = pd.read_sql(text("""
@@ -1449,14 +1431,25 @@ def simular_maquila(sku: Optional[str] = None):
                 h_stk = sop_stock.get(h_sku, 0)
                 h_qty = h["qty"] if h["qty"] > 0 else 1.0
                 h_equiv = math.floor(h_stk / h_qty)
+                h_cost = float(h.get("costo_unitario") or sop_costos.get(h_sku, 0) or 0)
+                conversion_cost = h_qty * h_cost + float(rec["costo_maquila_estimado"] or 0)
                 capacidad_por_hermanos += h_equiv
                 hermanos_disp.append({
                     "sku": h_sku,
                     "nombre": sop_nombres.get(h_sku, h["nombre"] or "Hermano"),
                     "stock_actual": h_stk,
                     "ratio": h_qty,
-                    "unidades_producibles": h_equiv
+                    "unidades_producibles": h_equiv,
+                    "costo_origen_unitario": h_cost,
+                    "costo_conversion_unitario": round(conversion_cost, 2),
+                    "costo_completo": h_cost > 0,
                 })
+
+            hermanos_disp.sort(key=lambda h: (
+                not h["costo_completo"],
+                h["costo_conversion_unitario"],
+                h["sku"],
+            ))
 
             # Materiales e insumos requeridos
             materiales_eval = []
@@ -1498,6 +1491,32 @@ def simular_maquila(sku: Optional[str] = None):
 
             max_producible = min(capacidad_por_hermanos, capacidad_por_materiales)
 
+            # Planificar una sola vez el origen del lote: primero la alternativa
+            # de menor costo completo y luego la siguiente si falta capacidad.
+            origenes_elegidos = []
+            unidades_por_asignar = int(max_producible)
+            costo_productos_origen = 0.0
+            for hermano in hermanos_disp:
+                if unidades_por_asignar <= 0:
+                    break
+                produce = min(hermano["unidades_producibles"], unidades_por_asignar)
+                if produce <= 0:
+                    continue
+                consume = produce * hermano["ratio"]
+                costo_origen = consume * hermano["costo_origen_unitario"]
+                costo_productos_origen += costo_origen
+                hermano["es_origen_elegido"] = True
+                hermano["unidades_a_producir"] = int(produce)
+                hermano["unidades_a_consumir"] = consume
+                origenes_elegidos.append({
+                    "sku": hermano["sku"],
+                    "nombre": hermano["nombre"],
+                    "unidades_a_producir": int(produce),
+                    "unidades_a_consumir": consume,
+                    "costo_conversion_unitario": hermano["costo_conversion_unitario"],
+                })
+                unidades_por_asignar -= int(produce)
+
             if max_producible == 0:
                 if capacidad_por_hermanos == 0 and capacidad_por_materiales == 0:
                     cuello_global = {"tipo": "GENERAL", "motivo": "Sin stock de hermanos ni insumos"}
@@ -1524,7 +1543,8 @@ def simular_maquila(sku: Optional[str] = None):
             horas_1p = round(max_producible / vel_uds_h, 2) if max_producible > 0 else 0.0
             costo_mo = round(horas_1p * c_hora, 2)
             costo_insumos = round(sum(m["costo_unitario"] * m["ratio"] * max_producible for m in materiales_eval), 2)
-            costo_total = round(costo_mo + costo_insumos, 2)
+            costo_productos_origen = round(costo_productos_origen, 2)
+            costo_total = round(costo_productos_origen + costo_mo + costo_insumos, 2)
             costo_u_maquila = round(costo_total / max_producible, 2) if max_producible > 0 else 0.0
 
             if cuello_material:
@@ -1542,10 +1562,13 @@ def simular_maquila(sku: Optional[str] = None):
                 "capacidad_por_hermanos": int(capacidad_por_hermanos),
                 "capacidad_por_materiales": int(capacidad_por_materiales if capacidad_por_materiales != float('inf') else 0),
                 "hermanos_disponibles": hermanos_disp,
+                "origenes_elegidos": origenes_elegidos,
+                "costos_incompletos": any(not h["costo_completo"] for h in hermanos_disp),
                 "materiales_evaluacion": materiales_eval,
                 "costeo_lote": {
                     "unidades": int(max_producible),
                     "costo_insumos": costo_insumos,
+                    "costo_productos_origen": costo_productos_origen,
                     "costo_mano_obra": costo_mo,
                     "costo_total": costo_total,
                     "costo_unitario_maquila": costo_u_maquila,

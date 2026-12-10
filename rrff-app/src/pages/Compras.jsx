@@ -774,7 +774,7 @@ export default function Compras() {
             🏭 Gestión y transformación durante la espera
           </h4>
           <p style={{ margin: 0 }}>
-            El stock familiar puede transformarse para cubrir déficits durante los cuatro meses de espera, respetando recetas y prioridades. Esto <b>no reemplaza la compra individual</b>: cada LINEAL, CR, PDQ o MB repone su propia cobertura al llegar el contenedor. Un SKU queda sin compra únicamente si su propio stock proyectado al arribo ya cubre su objetivo.
+            El stock familiar puede transformarse para cubrir déficits durante los cuatro meses de espera. Se atiende primero la mayor demanda y, entre las recetas disponibles, se elige el origen con menor costo total de conversión. Esto <b>no reemplaza la compra individual</b>: cada formato repone su propia cobertura al llegar el contenedor. Un SKU queda sin compra únicamente si su stock proyectado al arribo ya cubre su objetivo.
           </p>
         </div>
 
@@ -1059,7 +1059,7 @@ export default function Compras() {
                                       <div style={{ color: '#b91c1c' }}>Deficit espera: <b>{Number(s.deficit_espera_4_meses).toLocaleString('es-CL')}</b></div>
                                     )}
                                     {s.ambiguedad_maquila && (
-                                      <div style={{ color: '#b45309' }}>Revisar prioridad de maquila</div>
+                                      <div style={{ color: '#b45309' }}>Revisar costos o proporciones de maquila</div>
                                     )}
                                   </td>
                                   

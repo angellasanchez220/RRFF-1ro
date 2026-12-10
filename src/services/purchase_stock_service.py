@@ -14,14 +14,6 @@ except ModuleNotFoundError:
 
 
 MESES_ESPERA_CONTENEDOR = 4
-PRIORIDAD_FORMATO_DEFAULT = {
-    "LINEAL": 1,
-    "CR": 2,
-    "MB": 3,
-    "PDQ": 3,
-}
-
-
 def _numero(value, default=0.0):
     try:
         number = float(value)
@@ -86,27 +78,6 @@ def _clave_familia(row, familia):
     return "FAM-CODES:" + ",".join(codigos)
 
 
-def _prioridad_default(formato):
-    return PRIORIDAD_FORMATO_DEFAULT.get(str(formato or "").strip().upper(), 99)
-
-
-def _prioridad_planificacion(familia, identifier, sku, formato):
-    """Obtiene la prioridad editable del integrante o aplica la regla base."""
-    identifier = str(identifier or "").strip().upper()
-    sku = str(sku or "").strip().upper()
-    for member in familia.get("familia_skus") or []:
-        member_codes = {
-            str(member.get("codigo_femaco") or "").strip().upper(),
-            str(member.get("sku") or "").strip().upper(),
-        }
-        if identifier not in member_codes and sku not in member_codes:
-            continue
-        priority = _numero(member.get("prioridad_planificacion"), 0.0)
-        if priority > 0:
-            return int(priority)
-    return _prioridad_default(formato)
-
-
 def _transitos_mensuales(row, meses_espera):
     buckets = []
     has_buckets = any(
@@ -126,14 +97,8 @@ def _resolver_conversiones(
     candidates,
     states,
     identifier_to_position,
-    target_priority,
 ):
-    """Devuelve conversiones de menor prioridad sin duplicar inventario.
-
-    Una prioridad numérica menor se atiende primero. Por eso un origen sólo
-    puede desarmarse para un destino más prioritario. Las prioridades iguales
-    no se transforman entre sí; MB y PDQ quedan protegidos en el último nivel.
-    """
+    """Devuelve alternativas disponibles ordenadas por costo total unitario."""
     by_source = {}
     ambiguities = []
     for conversion in candidates:
@@ -142,8 +107,6 @@ def _resolver_conversiones(
         if source_position is None:
             continue
         source_state = states[source_position]
-        if source_state["prioridad"] <= target_priority:
-            continue
         origin_qty = max(_numero(conversion.get("cantidad_origen"), 1.0), 0.0001)
         destination_qty = max(_numero(conversion.get("cantidad_destino"), 1.0), 0.0001)
         if source_state["stock"] + 1e-9 < origin_qty:
@@ -153,15 +116,8 @@ def _resolver_conversiones(
             "cantidad_origen": origin_qty,
             "cantidad_destino": destination_qty,
             "source_position": source_position,
-            "prioridad_origen": int(
-                _numero(
-                    conversion.get(
-                        "prioridad_origen",
-                        conversion.get("prioridad"),
-                    ),
-                    source_state["prioridad"],
-                )
-            ),
+            "costo_total_unitario": _numero(conversion.get("costo_total_unitario"), 0.0),
+            "costo_completo": bool(conversion.get("costo_completo", False)),
         })
 
     usable = []
@@ -180,8 +136,10 @@ def _resolver_conversiones(
     return sorted(
         usable,
         key=lambda rule: (
-            rule["prioridad_origen"],
-            _prioridad_default(states[rule["source_position"]]["formato"]),
+            not rule["costo_completo"],
+            rule["costo_total_unitario"],
+            rule["cantidad_origen"] / rule["cantidad_destino"],
+            states[rule["source_position"]]["demanda_mensual"],
             rule["origen"],
         ),
     ), ambiguities
@@ -196,9 +154,9 @@ def calcular_compra_proyectada(
 
     La demanda mensual usa el mayor valor entre el promedio de los ultimos
     cuatro meses cerrados y las ultimas cuatro semanas mensualizadas a 30 dias.
-    En cada familia se atiende primero LINEAL, luego CR y finalmente MB/PDQ. Un
-    formato de menor prioridad puede cubrir uno superior sólo mediante receta
-    real; si la proporción no está informada se usa 1:1.
+    En cada familia se atiende primero el formato con mayor demanda. Para cada
+    faltante se comparan las recetas reales y se consume la alternativa de
+    menor costo total unitario; si falta la proporción se usa 1:1.
     """
     if df.empty:
         return df.copy()
@@ -220,17 +178,10 @@ def calcular_compra_proyectada(
         family_groups.setdefault(family_key, []).append(position)
 
         format_name = _formato_para_fila(row, family)
-        priority = _prioridad_planificacion(
-            family,
-            identifier,
-            sku_identifier,
-            format_name,
-        )
         states[position] = {
             "identifier": identifier,
             "sku": str(row.get("sku") or "").strip(),
             "formato": format_name,
-            "prioridad": priority,
             "family_key": family_key,
             "stock_inicial": max(_numero(row.get("stock_act")), 0.0),
             "stock": max(_numero(row.get("stock_act")), 0.0),
@@ -268,11 +219,14 @@ def calcular_compra_proyectada(
             ordered_positions = sorted(
                 positions,
                 key=lambda position: (
-                    states[position]["prioridad"],
-                    _prioridad_default(states[position]["formato"]),
+                    -states[position]["demanda_mensual"],
                     states[position]["identifier"],
                 ),
             )
+            demand_rank = {
+                position: rank
+                for rank, position in enumerate(ordered_positions, start=1)
+            }
             for target_position in ordered_positions:
                 target = states[target_position]
                 own_demand = target["demanda_mensual"]
@@ -293,7 +247,6 @@ def calcular_compra_proyectada(
                         candidates,
                         states,
                         identifier_to_position,
-                        target["prioridad"],
                     )
                     target["ambiguedades"].extend(ambiguities)
 
@@ -322,8 +275,8 @@ def calcular_compra_proyectada(
                             "mes": month,
                             "origen": source["identifier"],
                             "destino": target_identifier,
-                            "prioridad_origen": source["prioridad"],
-                            "prioridad_destino": target["prioridad"],
+                            "orden_demanda_destino": demand_rank[target_position],
+                            "costo_conversion_unitario": conversion["costo_total_unitario"],
                             "unidades_origen": consumed,
                             "unidades_producidas": produced,
                             "unidades_destino": used_for_shortage,
@@ -346,11 +299,16 @@ def calcular_compra_proyectada(
         final_purchase = _ceil_to_multiple(gross_purchase, row.get("ump"))
         family = family_by_position[position]
         family_positions = family_groups[state["family_key"]]
+        ordered_by_demand = sorted(
+            family_positions,
+            key=lambda p: (-states[p]["demanda_mensual"], states[p]["identifier"]),
+        )
         family_stock = sum(states[p]["stock_inicial"] for p in family_positions)
         confirmed_transit = sum(state["transitos"])
 
         result.at[position, "formato_compra"] = state["formato"]
-        result.at[position, "prioridad_planificacion"] = state["prioridad"]
+        result.at[position, "prioridad_planificacion"] = ordered_by_demand.index(position) + 1
+        result.at[position, "criterio_maquila"] = "DEMANDA_DESC_COSTO_ASC"
         result.at[position, "clave_familia_compra"] = state["family_key"]
         result.at[position, "sug_nombre_familia"] = family.get("nombre_familia", "")
         result.at[position, "sug_usa_stock_familia"] = state["maquila_recibida"] > 0

@@ -399,6 +399,7 @@ def _extraer_datos(engine) -> pd.DataFrame:
             COALESCE(NULLIF(TRIM(d.condicion), ''), d.estado) AS estado,
             COALESCE(d.stock_act, 0)           AS stock_act,
             COALESCE(d.ump, d.gancheras, 0)    AS ump,
+            COALESCE(d.costo_compra, 0)        AS costo_compra,
 {sem_select}
 {parcial_select}
             f.total_unidades_semanas_cerradas  AS total_4_sem_uds,
