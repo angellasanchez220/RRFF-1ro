@@ -129,7 +129,7 @@ class BuildMaquilaFamiliesTests(unittest.TestCase):
         self.assertTrue(next(m for m in familia["familia_skus"] if m["codigo_femaco"] == "COD-C")["no_transformable"])
 
     @patch("src.services.maquila_service.pd.read_sql")
-    def test_discontinued_member_does_not_add_family_stock(self, read_sql):
+    def test_discontinued_member_uses_normal_family_rules(self, read_sql):
         read_sql.return_value = pd.DataFrame([
             {
                 "familia_id": 1,
@@ -153,12 +153,16 @@ class BuildMaquilaFamiliesTests(unittest.TestCase):
 
         result = build_maquila_families(object(), lookup)
 
-        self.assertEqual(result["COD-A"]["stock_bruto_familia"], 10)
+        self.assertEqual(result["COD-A"]["stock_bruto_familia"], 100)
         member_b = next(
             member for member in result["COD-A"]["familia_skus"]
             if member["codigo_femaco"] == "COD-B"
         )
         self.assertTrue(member_b["descontinuado"])
+        self.assertIn(
+            "COD-B",
+            [member["codigo_femaco"] for member in result["COD-A"]["reemplazos_validos"]],
+        )
 
 
 if __name__ == "__main__":

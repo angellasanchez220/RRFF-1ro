@@ -28,26 +28,6 @@ def _codigo_miembro(miembro):
     return str(miembro.get("codigo_femaco") or miembro.get("sku") or "").strip().upper()
 
 
-def _check_descontinuados(conn, codigos):
-    if not codigos:
-        return
-    rows = conn.execute(text("""
-        SELECT codigo_femaco, sku, estado
-        FROM planificacion_sop
-        WHERE codigo_femaco = ANY(:codigos) OR sku = ANY(:codigos)
-    """), {"codigos": codigos}).fetchall()
-
-    descontinuados = []
-    for r in rows:
-        st = str(r[2] or "").strip().upper()
-        if st in ["DESCONTINUADO", "DESCONTINUADOS", "OBSOLETO", "INACTIVO", "INACTIVOS"]:
-            descontinuados.append(str(r[0] or r[1]))
-
-    if descontinuados:
-        bad_codigos = ", ".join(sorted(set(descontinuados)))
-        raise ValueError(f"Los siguientes códigos están descontinuados en catálogo: {bad_codigos}")
-
-
 def _normalize_excel_header(value) -> str:
     text_value = unicodedata.normalize("NFD", str(value or ""))
     text_value = "".join(char for char in text_value if unicodedata.category(char) != "Mn")
@@ -438,12 +418,6 @@ async def import_maquila_excel(
                     raise ValueError(
                         f"La familia '{group['nombre_familia']}' contiene productos o materiales duplicados"
                     )
-                product_codes = [
-                    member["codigo"] for member in resolved_members
-                    if member["tipo_componente"] == "PRODUCTO"
-                ]
-                _check_descontinuados(conn, product_codes)
-
                 if existing:
                     family_id = int(existing[0])
                     conn.execute(text("""
@@ -655,8 +629,6 @@ def create_receta(body: dict = Body(...), authorization: str = Header(None)):
 
     try:
         with engine.begin() as conn:
-            _check_descontinuados(conn, codigos_miembros)
-                
             result = conn.execute(text("""
                 INSERT INTO recetas_maquila (
                     sku_maquilable, descripcion, activa,
@@ -802,8 +774,6 @@ def update_receta(receta_id: int, body: dict = Body(...), authorization: str = H
 
     try:
         with engine.begin() as conn:
-            _check_descontinuados(conn, codigos_miembros)
-            
             conn.execute(text("""
                 UPDATE recetas_maquila 
                 SET descripcion = :desc, 
@@ -1099,7 +1069,7 @@ def _calcular_distribucion_homogenea_data(conn):
         asignaciones = {}
 
         ordered_targets = sorted(
-            [m for m in transformables if not m.get("es_descontinuado")],
+            transformables,
             key=lambda m: (-m["demanda"], m["codigo_femaco"]),
         )
         for demand_order, target in enumerate(ordered_targets, start=1):

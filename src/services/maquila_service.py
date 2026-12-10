@@ -296,12 +296,11 @@ def build_maquila_families(conn, lookup_dict):
                 
             info = get_info(nodo_alcanzable)
             familia_list.append(info)
-            if not info["descontinuado"]:
-                stock_bruto += info["stock_act"]
-                transito_bruto += info["cantidad_transito"]
+            stock_bruto += info["stock_act"]
+            transito_bruto += info["cantidad_transito"]
             
             if nodo_alcanzable != codigo:
-                if not info["no_transformable"] and not info["descontinuado"]:
+                if not info["no_transformable"]:
                     reemplazos_validos.append(info)
                     stock_reemplazable += info["stock_act"]
                     transito_reemplazable += info["cantidad_transito"]
