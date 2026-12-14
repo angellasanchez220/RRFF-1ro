@@ -46,7 +46,7 @@ Los archivos RAW operacionales se encuentran fuera de Git. La auditoría estruct
 | Inventario tienda | Implementada | `analytics_inventario_tienda_mensual.stock_fisico` | Snapshot, nunca suma meses |
 | Valor inventario | Implementada | `valor_stock` | Valor reportado en origen; no revaloriza historia |
 | Precio histórico | Disponible | `precio` en snapshot de inventario | No se usa para inventar ventas históricas |
-| Forecast | Parcial | `planificacion_sop` y CSV procesados | Falta versionado histórico de ejecuciones |
+| Forecast | Implementado desde Fase 3 | `planificacion_sop`, `forecast_versiones`, `forecast_version_detalle` | La historia comienza con la primera corrida posterior al cambio; no se inventan versiones anteriores |
 | Tránsito | Parcial | `control_embarques`, `fact_transito` | No existe destino tienda verificable |
 | Proveedor | Parcial | `control_embarques.proveedor`, maestra y OC | No existe una dimensión histórica consolidada única |
 | Costos/margen | Parcial/bloqueada | costos de maestra, maquila y Sell In | Falta definir costo FEMACO histórico y precio de venta comparable |
@@ -63,20 +63,54 @@ Los archivos RAW operacionales se encuentran fuera de Git. La auditoría estruct
 - **Participación:** valor del elemento dividido por el total del universo filtrado, calculado antes de Top N.
 - **Pareto:** orden descendente de valores positivos e inclusión del elemento que alcanza o supera el umbral.
 
+## Persistencia, correcciones y backfill
+
+Las fuentes analíticas usan estas llaves naturales:
+
+- Sell Out: periodo × SKU × tienda × canal.
+- Sell In: periodo × OC × SKU × tienda.
+- Inventario: periodo × SKU × tienda.
+
+Una nueva versión de un archivo reemplaza únicamente las llaves presentes en esa carga. Una carga parcial no borra otras tiendas, SKU, fuentes ni periodos. Antes de insertar, la carga se normaliza, resuelve duplicados conservando la última fila y ejecuta borrado dirigido más inserción dentro de una sola transacción. Cualquier error provoca rollback completo.
+
+El backfill es seguro por defecto:
+
+```bash
+python scripts/analytics_backfill.py --raw-dir data/raw
+python scripts/analytics_backfill.py --raw-dir data/raw --apply
+```
+
+El primer comando es un dry-run y lista fuentes, periodos, filas y duplicados. `--apply` es obligatorio para escribir. Para conciliar después de cargar, sin modificar información:
+
+```bash
+python scripts/analytics_reconcile.py --raw-dir data/raw --output reconcile.json
+```
+
+El reporte compara llaves naturales, duplicados, filas y totales por unidades/CLP. Debe ejecutarse en el entorno con PostgreSQL y archivos RAW reales; no se ejecutó contra producción durante el desarrollo.
+
+## Forecast versionado
+
+`planificacion_sop` conserva exactamente su reemplazo operativo actual. Tras una corrida exitosa, se agrega una cabecera inmutable en `forecast_versiones` y su detalle normalizado en `forecast_version_detalle`, con SKU, mes proyectado, horizonte, métrica y valor. Un error en el historial se registra pero no interrumpe el planner operativo. La API permite listar versiones y comparar las dos últimas o dos identificadores explícitos.
+
 ## Limitaciones explícitas
 
-Margen/rentabilidad, tránsito por tienda e histórico versionado de forecast permanecen bloqueados. CLP y ventas por tienda quedan habilitados después de reprocesar el pipeline y poblar las nuevas tablas. El archivo de inventario de casi 1 GB puede elevar el tiempo de sincronización; la transformación usa chunks y agrega antes de cargar PostgreSQL.
+Margen/rentabilidad y tránsito por tienda permanecen bloqueados porque no existe una fuente histórica comparable y verificada. CLP y ventas por tienda quedan habilitados después de reprocesar el pipeline y poblar las nuevas tablas. El archivo de inventario de casi 1 GB puede elevar el tiempo de sincronización; la transformación usa chunks y agrega antes de cargar PostgreSQL.
 
 ## Endpoints
 
 - `GET /api/analytics/metadata`
 - `POST /api/analytics/overview`
+- `POST /api/analytics/executive`
 - `POST /api/analytics/ranking`
 - `POST /api/analytics/pareto`
 - `GET /api/analytics/quality`
 - `POST /api/analytics/series`
 - `POST /api/analytics/comparison`
 - `POST /api/analytics/export-xlsx`
+- `POST /api/analytics/abc`, `/xyz`, `/abc-xyz`
+- `POST /api/analytics/contribution`, `/heatmap`, `/alerts`
+- `GET /api/analytics/product/{sku}`, `/store/{store}`
+- `GET /api/analytics/forecast-versions`, `/forecast-comparison`
 
 ## Pruebas y riesgos
 
