@@ -10,6 +10,10 @@ from typing import Any
 import math
 import pandas as pd
 from sqlalchemy import text
+from sqlalchemy import inspect
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
+from io import BytesIO
 
 
 FIELD_CANDIDATES = {
@@ -24,6 +28,15 @@ FIELD_CANDIDATES = {
     "transito": ["cantidad_transito", "transito"],
     "cobertura": ["duracion_actual", "meses_stock", "cobertura_actual"],
     "forecast": ["sugerencia_compra_inmediata_uds", "sugerencia_final"],
+}
+
+SOURCE_DEFS = {
+    "sell_out_unidades": ("analytics_sellout_mensual", "unidades", "real"),
+    "sell_out_clp": ("analytics_sellout_mensual", "venta_neta", "real"),
+    "sell_in_unidades": ("analytics_sellin_mensual", "unidades", "real"),
+    "sell_in_clp": ("analytics_sellin_mensual", "monto_neto", "real"),
+    "inventario_unidades": ("analytics_inventario_tienda_mensual", "stock_fisico", "snapshot"),
+    "inventario_clp": ("analytics_inventario_tienda_mensual", "valor_stock", "snapshot"),
 }
 
 
@@ -99,6 +112,17 @@ def pareto(rows: list[dict], target: float = 75) -> dict:
             "valor_universo": universe, "items": selected}
 
 
+def compare_periods(current: float | None, previous: float | None) -> dict:
+    if current is None or previous is None:
+        return {"actual": current, "comparado": previous, "diferencia": None,
+                "variacion_pct": None, "status": "datos_incompletos"}
+    difference = _finite(current) - _finite(previous)
+    return {"actual": _finite(current), "comparado": _finite(previous),
+            "diferencia": difference,
+            "variacion_pct": difference / abs(_finite(previous)) * 100 if _finite(previous) != 0 else None,
+            "status": "ok" if previous != 0 else "base_cero"}
+
+
 class AnalyticsService:
     def __init__(self, engine):
         self.engine = engine
@@ -107,6 +131,59 @@ class AnalyticsService:
         with self.engine.connect() as conn:
             df = pd.read_sql(text("SELECT * FROM planificacion_sop"), conn)
         return df, resolve_fields(df.columns)
+
+    def _has_table(self, table):
+        return inspect(self.engine).has_table(table)
+
+    def fact_dataset(self, metric: str):
+        definition = SOURCE_DEFS.get(metric)
+        if not definition:
+            return None, None
+        table, value_col, kind = definition
+        if not self._has_table(table):
+            return None, {"metric": metric, "available": False, "reason": f"Falta tabla {table}"}
+        with self.engine.connect() as conn:
+            df = pd.read_sql(text(f'SELECT * FROM {table}'), conn)
+        df["valor"] = pd.to_numeric(df.get(value_col), errors="coerce")
+        return df, {"metric": metric, "available": True, "source": table,
+                    "value_column": value_col, "kind": kind}
+
+    @staticmethod
+    def _filter_fact(df, filters):
+        result=df.copy()
+        mapping={"sku":"sku","codigo":"codigo_femaco","tienda":"tienda",
+                 "tienda_id":"tienda_id","formato":"formato"}
+        for key,col in mapping.items():
+            values=(filters or {}).get(key)
+            if values and col in result:
+                values=values if isinstance(values,list) else [values]
+                result=result[result[col].fillna('').astype(str).isin([str(v) for v in values])]
+        if "periodo" in result:
+            dates=pd.to_datetime(result["periodo"],errors="coerce")
+            if (filters or {}).get("desde"): result=result[dates >= pd.to_datetime(filters["desde"])]
+            if (filters or {}).get("hasta"): result=result[dates <= pd.to_datetime(filters["hasta"])]
+        return result
+
+    @staticmethod
+    def _fact_dimension(df, dimension):
+        candidates={"producto":["sku","producto"],"sku":["sku"],"codigo":["codigo_femaco"],
+                    "tienda":["tienda_id","tienda"],"formato":["formato"],"periodo":["periodo"]}
+        cols=[c for c in candidates.get(dimension,[dimension]) if c in df]
+        if not cols: return []
+        work=df.copy()
+        for c in cols: work[c]=work[c].fillna('Sin clasificación').astype(str)
+        work["_id"]=work[cols[0]]
+        work["_description"]=work[cols[-1]]
+        grouped=work.groupby(["_id","_description"],dropna=False)["valor"].sum(min_count=1).reset_index()
+        return [{"id":str(r["_id"]),"descripcion":str(r["_description"]),"valor":_finite(r["valor"])}
+                for _,r in grouped.iterrows()]
+
+    @staticmethod
+    def _snapshot_scope(df, source, filters):
+        if source and source.get("kind") == "snapshot" and "periodo" in df and not any((filters or {}).get(k) for k in ("desde","hasta")):
+            periods=pd.to_datetime(df["periodo"],errors="coerce")
+            if periods.notna().any(): return df[periods == periods.max()]
+        return df
 
     def context(self, filters=None):
         df, fields = self.dataset()
@@ -120,7 +197,14 @@ class AnalyticsService:
             col = fields.get(key)
             options[key] = sorted(df[col].dropna().astype(str).unique().tolist()) if col else []
         enabled = {k: bool(v) for k, v in fields.items()}
-        return {"fields": fields, "metrics_available": enabled, "options": options,
+        sources={metric:{"available":self._has_table(table),"source":table,"column":column,"kind":kind}
+                 for metric,(table,column,kind) in SOURCE_DEFS.items()}
+        for dimension,table in (("tienda","analytics_sellout_mensual"),):
+            if self._has_table(table):
+                with self.engine.connect() as conn:
+                    vals=conn.execute(text(f"SELECT DISTINCT tienda FROM {table} WHERE tienda IS NOT NULL AND tienda <> '' ORDER BY tienda")).scalars().all()
+                options[dimension]=list(vals)
+        return {"fields": fields, "metrics_available": enabled, "sources":sources,"options": options,
                 "rows": len(df), "updated_at": datetime.now(timezone.utc).isoformat()}
 
     def overview(self, filters=None):
@@ -139,11 +223,23 @@ class AnalyticsService:
                 "rows": len(df)}
 
     def ranked(self, dimension, metric, filters=None, limit=20, bottom=False):
+        if metric in SOURCE_DEFS:
+            fact,source=self.fact_dataset(metric)
+            if fact is None: return {"items":[],"dimension":dimension,"metric":metric,"source":source}
+            scoped=self._snapshot_scope(self._filter_fact(fact,filters or {}),source,filters)
+            rows=self._fact_dimension(scoped,dimension)
+            return {"items":ranking(rows,limit,bottom),"dimension":dimension,"metric":metric,"source":source}
         df, fields = self.context(filters)
         return {"items": ranking(aggregate_dimension(df, dimension, metric, fields), limit, bottom),
                 "dimension": dimension, "metric": metric}
 
     def pareto(self, dimension, metric, filters=None, target=75):
+        if metric in SOURCE_DEFS:
+            fact,source=self.fact_dataset(metric)
+            if fact is None: return {**pareto([],target),"source":source}
+            scoped=self._snapshot_scope(self._filter_fact(fact,filters or {}),source,filters)
+            result=pareto(self._fact_dimension(scoped,dimension),target)
+            return {**result,"source":source}
         df, fields = self.context(filters)
         return pareto(aggregate_dimension(df, dimension, metric, fields), target)
 
@@ -156,3 +252,35 @@ class AnalyticsService:
                 "columns": len(df.columns), "fields": fields,
                 "warnings": [f"{key}: dato no disponible" for key, value in fields.items() if not value],
                 "updated_at": datetime.now(timezone.utc).isoformat()}
+
+    def series(self, metric, filters=None, dimension="periodo"):
+        fact,source=self.fact_dataset(metric)
+        if fact is None: return {"items":[],"source":source}
+        return {"items":self._fact_dimension(self._filter_fact(fact,filters or {}),dimension),"source":source}
+
+    def comparison(self, metric, filters=None, mode="previous_period"):
+        fact,source=self.fact_dataset(metric)
+        if fact is None or "periodo" not in fact: return {**compare_periods(None,None),"source":source}
+        filtered=self._filter_fact(fact,filters or {})
+        monthly=filtered.assign(periodo=pd.to_datetime(filtered.periodo)).groupby('periodo').valor.sum().sort_index()
+        if monthly.empty: return {**compare_periods(None,None),"source":source}
+        current_date=monthly.index[-1]
+        previous_date=current_date-pd.DateOffset(years=1) if mode=='previous_year' else current_date-pd.DateOffset(months=1)
+        result=compare_periods(monthly.get(current_date),monthly.get(previous_date))
+        return {**result,"periodo_actual":str(current_date.date()),"periodo_comparado":str(previous_date.date()),"source":source,
+                "warning":"El último periodo puede estar incompleto" if current_date.month==datetime.now().month else None}
+
+    def export_xlsx(self, metric, dimension, filters=None, mode="ranking", limit=0, target=75):
+        payload=self.pareto(dimension,metric,filters,target) if mode=='pareto' else self.ranked(dimension,metric,filters,limit,False)
+        rows=payload.get('items',[]); wb=Workbook(); ws=wb.active; ws.title='Datos'
+        headers=list(rows[0].keys()) if rows else ['estado']; ws.append(headers)
+        if rows:
+            for row in rows: ws.append([row.get(h) for h in headers])
+        else: ws.append(['Datos no disponibles'])
+        for cell in ws[1]: cell.font=Font(bold=True,color='FFFFFF'); cell.fill=PatternFill('solid',fgColor='24352B')
+        meta=wb.create_sheet('Metadata'); metadata=[('Fecha generación',datetime.now(timezone.utc).isoformat()),('Métrica',metric),
+            ('Dimensión',dimension),('Modo',mode),('Filtros',str(filters or {})),('Fuente',str(payload.get('source') or 'planificacion_sop')),
+            ('Definición','Participación calculada sobre el universo filtrado antes de limitar resultados')]
+        for row in metadata: meta.append(row)
+        meta.column_dimensions['A'].width=24; meta.column_dimensions['B'].width=80
+        out=BytesIO(); wb.save(out); out.seek(0); return out

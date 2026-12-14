@@ -1,6 +1,8 @@
 import unittest
 import pandas as pd
-from api.services.analytics_service import apply_filters, pareto, ranking, resolve_fields
+from openpyxl import load_workbook
+from io import BytesIO
+from api.services.analytics_service import AnalyticsService, apply_filters, compare_periods, pareto, ranking, resolve_fields
 
 
 ROWS = [
@@ -31,6 +33,19 @@ class AnalyticsRulesTest(unittest.TestCase):
         fields = resolve_fields(df.columns)
         result = apply_filters(df, {"familia":["A"], "formato":["CR"]}, fields)
         self.assertEqual(result["sku"].tolist(), ["1"])
+
+    def test_temporal_comparison_handles_zero_and_missing(self):
+        self.assertEqual(compare_periods(120,100)['variacion_pct'],20)
+        self.assertEqual(compare_periods(5,0)['status'],'base_cero')
+        self.assertEqual(compare_periods(None,5)['status'],'datos_incompletos')
+
+    def test_xlsx_export_keeps_numbers_and_metadata(self):
+        service=object.__new__(AnalyticsService)
+        service.ranked=lambda *args,**kwargs:{'items':[{'id':'A','valor':1250.5}], 'source':{'source':'fact'}}
+        data=service.export_xlsx('sell_out_clp','producto',{},'ranking')
+        wb=load_workbook(BytesIO(data.read()),data_only=True)
+        self.assertEqual(wb['Datos']['B2'].value,1250.5)
+        self.assertEqual(wb['Metadata']['A2'].value,'Métrica')
 
 
 if __name__ == '__main__':
