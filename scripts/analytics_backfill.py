@@ -1,6 +1,7 @@
 """Backfill seguro de hechos analíticos. No aplica cambios sin --apply."""
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -18,6 +19,8 @@ BUILDERS = {
 }
 
 def plan_backfill(raw_dir: Path, apply: bool = False):
+    if apply and os.getenv("ANALYTICS_ISOLATED_DB") != "1":
+        raise RuntimeError("--apply exige ANALYTICS_ISOLATED_DB=1 y una base PostgreSQL aislada verificada")
     engine = _build_engine() if apply else None
     report=[]
     for filename,builder in BUILDERS.items():
@@ -26,7 +29,19 @@ def plan_backfill(raw_dir: Path, apply: bool = False):
             report.append({"source":filename,"status":"missing"}); continue
         table=ANALYTICS_TABLES[filename]
         summary=_upsert_analytics_rows(df,table,engine,dry_run=not apply)
-        report.append({"source":filename,"status":"applied" if apply else "dry-run",**summary})
+        source_path = raw_dir / {"analytics_sellout_mensual.csv":"sellout_historico.csv",
+                                 "analytics_sellin_mensual.csv":"sellin_historico.csv",
+                                 "analytics_inventario_tienda_mensual.csv":"estado_inventario_hc.csv"}[filename]
+        numeric_totals = {}
+        for column in df.select_dtypes(include="number").columns:
+            numeric_totals[column] = float(df[column].sum(min_count=1)) if df[column].notna().any() else None
+        key_columns = [column for column in ("periodo", "sku") if column in df]
+        report.append({"source":filename,"source_path":str(source_path),
+                       "source_bytes":source_path.stat().st_size if source_path.exists() else None,
+                       "status":"applied" if apply else "dry-run", "columns":list(df.columns),
+                       "distinct_skus":int(df["sku"].nunique()) if "sku" in df else None,
+                       "null_key_rows":int(df[key_columns].isna().any(axis=1).sum()) if key_columns else None,
+                       "numeric_totals":numeric_totals, **summary})
     return report
 
 def main():

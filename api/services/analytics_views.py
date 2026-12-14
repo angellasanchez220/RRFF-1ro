@@ -10,6 +10,22 @@ from sqlalchemy import text
 SCHEMA_VERSION = 1
 MAX_CARDS = 100
 MAX_CONFIG_BYTES = 250_000
+FORBIDDEN_DATA_KEYS = {"items", "rows", "dataset", "commercialData", "inventoryData", "records", "results"}
+
+
+def validate_view_id(view_id: str) -> str:
+    try:
+        return str(uuid.UUID(str(view_id)))
+    except (ValueError, TypeError, AttributeError) as error:
+        raise ValueError("Identificador de vista inválido") from error
+
+
+def _contains_embedded_data(value) -> bool:
+    if isinstance(value, dict):
+        return any(key in FORBIDDEN_DATA_KEYS or _contains_embedded_data(child) for key, child in value.items())
+    if isinstance(value, list):
+        return any(_contains_embedded_data(child) for child in value)
+    return False
 
 
 def validate_view_config(config: dict) -> dict:
@@ -33,8 +49,7 @@ def validate_view_config(config: dict) -> dict:
     if len(payload.encode("utf-8")) > MAX_CONFIG_BYTES:
         raise ValueError("La configuración excede el tamaño permitido")
     # Evita que una vista sea usada para almacenar resultados comerciales.
-    forbidden = {"items", "rows", "dataset", "commercialData", "inventoryData"}
-    if any(key in forbidden for card in cards for key in card):
+    if _contains_embedded_data(normalized):
         raise ValueError("La vista solo puede guardar referencias y preferencias, no datos comerciales")
     return normalized
 
@@ -54,6 +69,10 @@ class AnalyticsViewRepository:
         return [dict(row) for row in rows]
 
     def create(self, username: str, name: str, description: str, config: dict):
+        if not username.strip():
+            raise ValueError("Usuario no autenticado")
+        if not name.strip():
+            raise ValueError("El nombre de la vista es obligatorio")
         normalized = validate_view_config(config)
         view_id = str(uuid.uuid4())
         with self.engine.begin() as conn:
@@ -68,6 +87,9 @@ class AnalyticsViewRepository:
 
     def update(self, username: str, view_id: str, name: str, description: str,
                config: dict, default: bool = False):
+        view_id = validate_view_id(view_id)
+        if not name.strip():
+            raise ValueError("El nombre de la vista es obligatorio")
         normalized = validate_view_config(config)
         now = datetime.now(timezone.utc)
         with self.engine.begin() as conn:
@@ -89,6 +111,7 @@ class AnalyticsViewRepository:
         return True
 
     def delete(self, username: str, view_id: str):
+        view_id = validate_view_id(view_id)
         with self.engine.begin() as conn:
             result = conn.execute(text("DELETE FROM analytics_vistas WHERE id=:id AND username=:username"),
                                   {"id": view_id, "username": username})

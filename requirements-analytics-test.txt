@@ -1,0 +1,11 @@
+# Entorno reproducible de validación de Analítica (Python 3.11.x).
+fastapi==0.168.1
+httpx==0.29.0
+openpyxl==3.1.5
+pandas==3.0.2
+playwright==1.66.0
+psycopg2-binary==2.9.13
+python-dotenv==1.2.3
+pytest==9.2.0
+SQLAlchemy==2.0.53
+statsmodels==0.15.0

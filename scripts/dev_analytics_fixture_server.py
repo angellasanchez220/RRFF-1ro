@@ -57,6 +57,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,fmt,*args):pass
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('--port',type=int,default=5187);args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--port',type=int,default=5187)
+    parser.add_argument('--dist-dir',type=Path,default=DIST);args=parser.parse_args()
+    DIST=args.dist_dir.resolve()
     if not DIST.exists():raise SystemExit('Ejecute npm run build antes de iniciar el fixture visual')
     print(f'Fixture visual: http://127.0.0.1:{args.port}',flush=True);ThreadingHTTPServer(('127.0.0.1',args.port),Handler).serve_forever()
