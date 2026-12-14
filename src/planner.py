@@ -1518,6 +1518,23 @@ def run_planning(archivos_proc=None) -> dict:
     log.info("--- [4.7] Persistencia en PostgreSQL ---")
     count = _persistir(df, engine)
 
+    # Historial aditivo: la tabla operativa conserva su comportamiento y cada
+    # corrida exitosa queda además congelada como una versión independiente.
+    forecast_version = None
+    try:
+        from src.services.forecast_snapshot_service import persist_forecast_version
+    except ModuleNotFoundError:
+        from services.forecast_snapshot_service import persist_forecast_version
+    try:
+        forecast_version = persist_forecast_version(
+            engine, df, meses, hoy,
+            parameters={"mes_base": MES_BASE, "anio_base": ANIO_BASE, "horizonte_meses": 12},
+        )
+        log.info("Forecast versionado: %s (%d filas)", forecast_version["version_id"], forecast_version["rows"])
+    except Exception as snapshot_error:
+        # El historial no debe dejar fuera de servicio el planner operativo.
+        log.exception("No fue posible guardar la versión histórica del forecast: %s", snapshot_error)
+
     # Reporte de verificación
     log.info("=" * 60)
     log.info("VERIFICACION PLANIFICACION_SOP:")
@@ -1562,6 +1579,7 @@ def run_planning(archivos_proc=None) -> dict:
         "tabla"   : TABLA_PLAN,
         "filas"   : count,
         "columnas": len(df.columns),
+        "forecast_version": forecast_version,
     }
 
 
