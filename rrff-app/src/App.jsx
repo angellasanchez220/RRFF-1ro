@@ -8,6 +8,7 @@ import Admin     from './pages/Admin';
 import Maquila   from './pages/Maquila';
 import MaterialesMaquila from './pages/MaterialesMaquila';
 import OrdenesCompra from './pages/OrdenesCompra';
+import Analytics from './pages/Analytics';
 import ErrorBoundary from './components/ErrorBoundary';
 
 export default function App() {
@@ -20,7 +21,7 @@ export default function App() {
   useEffect(() => {
     const handleHashChange = () => {
       const hash = window.location.hash.replace('#/', '').replace('#', '') || 'dashboard';
-      if (['dashboard', 'compras', 'maquila', 'materiales-maquila', 'ordenes-compra', 'admin'].includes(hash)) {
+      if (['dashboard', 'analytics', 'compras', 'maquila', 'materiales-maquila', 'ordenes-compra', 'admin'].includes(hash)) {
         setPage(hash);
       }
     };
@@ -85,7 +86,7 @@ export default function App() {
       setPage('dashboard');
     } else {
       const hash = window.location.hash.replace('#/', '').replace('#', '');
-      if (['dashboard', 'compras', 'maquila', 'materiales-maquila', 'ordenes-compra', 'admin'].includes(hash)) {
+      if (['dashboard', 'analytics', 'compras', 'maquila', 'materiales-maquila', 'ordenes-compra', 'admin'].includes(hash)) {
         setPage(hash);
       } else {
         setPage('dashboard');
@@ -121,6 +122,7 @@ export default function App() {
           >
             📊 Dashboard
           </button>
+          <button className={page === 'analytics' ? 'active' : ''} onClick={() => setPage('analytics')}>📈 Analítica</button>
           <button
             className={page === 'compras' ? 'active' : ''}
             onClick={() => setPage('compras')}
@@ -168,6 +170,7 @@ export default function App() {
       {/* ── CONTENIDO ── */}
       <ErrorBoundary key={page}>
         {page === 'dashboard'          && <Dashboard />}
+        {page === 'analytics'          && <Analytics />}
         {page === 'compras'            && <Compras />}
         {page === 'maquila'            && <Maquila />}
         {page === 'materiales-maquila' && <MaterialesMaquila />}

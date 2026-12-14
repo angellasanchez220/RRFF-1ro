@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from api.routes import auth, sop, upload, maquila, maquila_ordenes, export, forecast, ordenes_compra, materiales_maquila, kardex
+from api.routes import auth, sop, upload, maquila, maquila_ordenes, export, forecast, ordenes_compra, materiales_maquila, kardex, analytics
 from api.routes.auth import require_authenticated
 
 app = FastAPI(title="RRFF Soft API", version="2.1.0")
@@ -48,6 +48,7 @@ app.include_router(materiales_maquila.router, prefix="/api/materiales-maquila", 
 app.include_router(ordenes_compra.router, prefix="/api/ordenes-compra", tags=["Ordenes de Compra"], dependencies=[Depends(require_authenticated)])
 app.include_router(kardex.router, prefix="/api/kardex", tags=["Kardex"], dependencies=[Depends(require_authenticated)])
 app.include_router(export.router, prefix="/api/export", tags=["Export"], dependencies=[Depends(require_authenticated)])
+app.include_router(analytics.router, prefix="/api/analytics", tags=["Analytics"], dependencies=[Depends(require_authenticated)])
 
 
 
