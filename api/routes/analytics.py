@@ -12,6 +12,9 @@ def metadata(): return service.metadata()
 @router.post('/overview')
 def overview(filters: dict = Body(default={})): return service.overview(filters)
 
+@router.post('/executive')
+def executive(filters: dict = Body(default={})): return service.executive(filters)
+
 @router.post('/ranking')
 def get_ranking(filters: dict = Body(default={}), dimension: str = Query('producto'),
                 metric: str = Query('sell_out'), limit: int = Query(20, ge=0, le=1000),
@@ -70,3 +73,10 @@ def store_detail(store:str): return service.store_detail(store)
 
 @router.post('/alerts')
 def alerts(filters:dict=Body(default={})): return service.alerts(filters)
+
+@router.get('/forecast-versions')
+def forecast_versions(limit:int=Query(20,ge=1,le=200)): return service.forecast_versions(limit)
+
+@router.get('/forecast-comparison')
+def forecast_comparison(current_version:str|None=None,previous_version:str|None=None):
+    return service.forecast_comparison(current_version,previous_version)

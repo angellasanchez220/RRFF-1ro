@@ -231,6 +231,62 @@ class AnalyticsService:
                                  "margen": "Costo y precio de venta aún no están integrados"},
                 "rows": len(df)}
 
+    def executive(self, filters=None):
+        """Resumen multifuente; cada KPI explicita periodo y base comparada."""
+        kpis = {}
+        for metric in ("sell_out_clp", "sell_out_unidades", "sell_in_clp", "sell_in_unidades"):
+            fact, source = self.fact_dataset(metric)
+            if fact is None or "periodo" not in fact:
+                kpis[metric] = {"available": False, "source": source}
+                continue
+            scoped = self._filter_fact(fact, filters or {}).copy()
+            scoped["periodo"] = pd.to_datetime(scoped["periodo"], errors="coerce")
+            monthly = scoped.dropna(subset=["periodo"]).groupby("periodo").valor.sum(min_count=1).sort_index()
+            if monthly.empty:
+                kpis[metric] = {"available": False, "source": source, "reason": "Sin periodos para los filtros"}
+                continue
+            current_period = monthly.index[-1]
+            current = _finite(monthly.iloc[-1])
+            previous_period = current_period - pd.DateOffset(months=1)
+            previous_year = current_period - pd.DateOffset(years=1)
+            prior = monthly.get(previous_period)
+            yoy = monthly.get(previous_year)
+            ytd_current = monthly[(monthly.index.year == current_period.year) & (monthly.index.month <= current_period.month)].sum()
+            ytd_previous = monthly[(monthly.index.year == current_period.year - 1) & (monthly.index.month <= current_period.month)].sum()
+            kpis[metric] = {
+                "available": True, "value": current, "period": str(current_period.date()), "source": source,
+                "previous": compare_periods(current, None if pd.isna(prior) else prior),
+                "previous_year": compare_periods(current, None if pd.isna(yoy) else yoy),
+                "ytd": compare_periods(_finite(ytd_current), _finite(ytd_previous) if ytd_previous != 0 else None),
+                "trend": "up" if prior is not None and current > prior else ("down" if prior is not None and current < prior else "flat"),
+            }
+        sales_metric = "sell_out_clp" if kpis.get("sell_out_clp", {}).get("available") else "sell_out_unidades"
+        product_rank = self.ranked("producto", sales_metric, filters, 0, False).get("items", [])
+        store_rank = self.ranked("tienda", sales_metric, filters, 0, False).get("items", [])
+        def concentration(items, n=10):
+            total = sum(_finite(x.get("valor")) for x in items)
+            top = sum(_finite(x.get("valor")) for x in items[:n])
+            return {"top": n, "share_pct": top / total * 100 if total else None, "universe": len(items)}
+        inventory, inventory_source = self.fact_dataset("inventario_clp")
+        inventory_value = None
+        inventory_period = None
+        if inventory is not None and "periodo" in inventory:
+            scoped = self._snapshot_scope(self._filter_fact(inventory, filters or {}), inventory_source, filters)
+            inventory_value = _finite(scoped.valor.sum())
+            periods = pd.to_datetime(scoped.periodo, errors="coerce")
+            inventory_period = str(periods.max().date()) if periods.notna().any() else None
+        return {
+            "kpis": kpis,
+            "concentration": {"products": concentration(product_rank), "stores": concentration(store_rank)},
+            "participation": {
+                "family": self.ranked("familia", sales_metric, filters, 0, False).get("items", []),
+                "format": self.ranked("formato", sales_metric, filters, 0, False).get("items", []),
+            },
+            "inventory_value": {"value": inventory_value, "period": inventory_period, "source": inventory_source},
+            "risks": self.alerts(filters),
+            "metric_used_for_participation": sales_metric,
+        }
+
     def ranked(self, dimension, metric, filters=None, limit=20, bottom=False):
         if metric in SOURCE_DEFS:
             fact,source=self.fact_dataset(metric)
@@ -376,3 +432,36 @@ class AnalyticsService:
             elif coverage is not None and coverage>16: alerts.append({'entity':sku,'indicator':'cobertura_semanas','value':coverage,'threshold':16,'reason':'Posible sobrestock','priority':'media','updated_at':now})
             elif sales==0 and stock>0: alerts.append({'entity':sku,'indicator':'sell_out','value':0,'threshold':0,'reason':'Inventario sin movimiento reciente','priority':'media','updated_at':now})
         return {'items':alerts,'count':len(alerts),'external_notifications':False}
+
+    def forecast_versions(self, limit=20):
+        if not self._has_table('forecast_versiones'):
+            return {'items': [], 'available': False, 'reason': 'Aún no existen corridas versionadas'}
+        with self.engine.connect() as conn:
+            rows=conn.execute(text('''
+                SELECT version_id, generated_at, base_date, parameters, source,
+                       (SELECT COUNT(*) FROM forecast_version_detalle d WHERE d.version_id=v.version_id) AS rows
+                FROM forecast_versiones v ORDER BY generated_at DESC LIMIT :limit
+            '''),{'limit':limit}).mappings().all()
+        return {'items':[dict(r) for r in rows],'available':True}
+
+    def forecast_comparison(self, current_version=None, previous_version=None):
+        if not self._has_table('forecast_versiones') or not self._has_table('forecast_version_detalle'):
+            return {'items': [], 'available': False, 'reason': 'Aún no existen corridas versionadas'}
+        versions=self.forecast_versions(2)['items']
+        current_version=current_version or (versions[0]['version_id'] if versions else None)
+        previous_version=previous_version or (versions[1]['version_id'] if len(versions)>1 else None)
+        if not current_version or not previous_version:
+            return {'items': [], 'available': False, 'reason': 'Se requieren al menos dos versiones'}
+        with self.engine.connect() as conn:
+            rows=conn.execute(text('''
+                SELECT c.sku, c.periodo_proyectado, c.horizonte, c.metrica,
+                       c.valor AS actual, p.valor AS anterior, c.valor-p.valor AS diferencia
+                FROM forecast_version_detalle c
+                FULL OUTER JOIN forecast_version_detalle p
+                  ON p.sku=c.sku AND p.periodo_proyectado=c.periodo_proyectado AND p.metrica=c.metrica
+                 AND p.version_id=:previous
+                WHERE c.version_id=:current
+                ORDER BY ABS(COALESCE(c.valor,0)-COALESCE(p.valor,0)) DESC
+            '''),{'current':current_version,'previous':previous_version}).mappings().all()
+        return {'items':[dict(r) for r in rows], 'available':True,
+                'current_version':current_version,'previous_version':previous_version}
