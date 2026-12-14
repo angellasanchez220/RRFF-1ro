@@ -22,6 +22,7 @@ Dependencias: sqlalchemy, psycopg2-binary, pandas, python-dotenv
 import logging
 import os
 import sys
+import uuid
 from pathlib import Path
 
 import pandas as pd
@@ -47,6 +48,11 @@ ANALYTICS_TABLES = {
     "analytics_sellout_mensual.csv": "analytics_sellout_mensual",
     "analytics_sellin_mensual.csv": "analytics_sellin_mensual",
     "analytics_inventario_tienda_mensual.csv": "analytics_inventario_tienda_mensual",
+}
+ANALYTICS_KEYS = {
+    "analytics_sellout_mensual": ["periodo", "sku", "tienda_id", "canal"],
+    "analytics_sellin_mensual": ["periodo", "oc", "sku", "tienda_id"],
+    "analytics_inventario_tienda_mensual": ["periodo", "sku", "tienda_id"],
 }
 CHUNK_SIZE          = 500   # filas por lote de inserción
 
@@ -254,6 +260,56 @@ def _refresh_table_rows(df: pd.DataFrame, tabla: str, engine) -> int:
 
     log.info("  Confirmado en BD: %d filas en tabla '%s'", count, tabla)
     return int(count or 0)
+
+
+def _upsert_analytics_rows(df: pd.DataFrame, tabla: str, engine, dry_run: bool = False) -> dict:
+    """Actualiza solo claves presentes, conservando periodos y filas no afectados.
+
+    La carga usa staging y una única transacción: elimina las claves naturales
+    recibidas e inserta su versión corregida. Una carga parcial nunca borra otras
+    filas del mismo periodo. Repetir el mismo archivo es idempotente.
+    """
+    keys = ANALYTICS_KEYS[tabla]
+    work = df.copy()
+    work.columns = (work.columns.str.lower().str.replace(r"[\s\-/]+", "_", regex=True)
+                    .str.replace(r"[^a-z0-9_]", "", regex=True).str.strip("_"))
+    missing = [key for key in keys if key not in work.columns]
+    if missing:
+        raise ValueError(f"{tabla}: faltan claves naturales {missing}")
+    work["periodo"] = pd.to_datetime(work["periodo"], errors="coerce").dt.strftime("%Y-%m-%d")
+    work = work.dropna(subset=["periodo", "sku"])
+    for key in keys:
+        if key != "periodo":
+            work[key] = work[key].fillna("").astype(str).str.strip()
+    duplicates = int(work.duplicated(keys, keep=False).sum())
+    work = work.drop_duplicates(keys, keep="last")
+    summary = {"table": tabla, "rows": len(work), "duplicates_resolved": duplicates,
+               "periods": sorted(str(x) for x in work["periodo"].unique()), "dry_run": dry_run}
+    if dry_run or work.empty:
+        return summary
+
+    staging = f"_stg_{tabla}_{uuid.uuid4().hex[:8]}"
+    inspector = inspect(engine)
+    try:
+        with engine.begin() as conn:
+            if not inspector.has_table(tabla):
+                work.head(0).to_sql(tabla, conn, if_exists="replace", index=False)
+            db_cols = {c["name"] for c in inspect(conn).get_columns(tabla)}
+            extra = [c for c in work.columns if c not in db_cols]
+            if extra:
+                raise RuntimeError(f"{tabla}: columnas no migradas {extra}")
+            work.to_sql(staging, conn, if_exists="replace", index=False, chunksize=CHUNK_SIZE, method="multi")
+            join = " AND ".join(f't."{k}" IS NOT DISTINCT FROM s."{k}"' for k in keys)
+            conn.execute(text(f'DELETE FROM "{tabla}" t USING "{staging}" s WHERE {join}'))
+            cols = ", ".join(f'"{c}"' for c in work.columns)
+            conn.execute(text(f'INSERT INTO "{tabla}" ({cols}) SELECT {cols} FROM "{staging}"'))
+            conn.execute(text(f'DROP TABLE "{staging}"'))
+            count = conn.execute(text(f'SELECT COUNT(*) FROM "{tabla}"')).scalar()
+        summary["table_rows_after"] = int(count or 0)
+        return summary
+    except Exception:
+        # PostgreSQL revierte DELETE/INSERT/DDL de staging al abortar la transacción.
+        raise
 
 
 def _verify_tables(engine, tablas: list[str]) -> None:
@@ -499,8 +555,8 @@ def run_loading(archivos_proc: dict[str, Path] | None = None) -> dict[str, int]:
             continue
         try:
             df = _read_processed_csv(filename)
-            count = _load_table(df, table, engine, if_exists="replace")
-            resultados[table] = count
+            summary = _upsert_analytics_rows(df, table, engine)
+            resultados[table] = summary.get("table_rows_after", summary["rows"])
             with engine.begin() as conn:
                 for col in ("periodo", "sku", "tienda_id"):
                     if col in df.columns:
