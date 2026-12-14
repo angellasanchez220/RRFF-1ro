@@ -1,10 +1,20 @@
-from fastapi import APIRouter, Body, Query
+from fastapi import APIRouter, Body, Query, Depends, HTTPException
+from pydantic import BaseModel, Field
 from fastapi.responses import StreamingResponse
 from api.db import engine
+from api.routes.auth import require_authenticated
 from api.services.analytics_service import AnalyticsService
+from api.services.analytics_views import AnalyticsViewRepository
 
 router = APIRouter()
 service = AnalyticsService(engine)
+views = AnalyticsViewRepository(engine)
+
+class ViewPayload(BaseModel):
+    nombre: str = Field(min_length=1, max_length=100)
+    descripcion: str = Field(default='', max_length=500)
+    configuracion: dict
+    es_predeterminada: bool = False
 
 @router.get('/metadata')
 def metadata(): return service.metadata()
@@ -86,3 +96,30 @@ def purchases(): return service.purchases_analytics()
 
 @router.get('/maquila')
 def maquila(): return service.maquila_analytics()
+
+@router.get('/views')
+def list_views(payload:dict=Depends(require_authenticated)):
+    return {'items':views.list(str(payload.get('sub') or ''))}
+
+@router.post('/views')
+def create_view(body:ViewPayload,payload:dict=Depends(require_authenticated)):
+    try:
+        return views.create(str(payload.get('sub') or ''),body.nombre,body.descripcion,body.configuracion)
+    except ValueError as error:
+        raise HTTPException(422,str(error))
+
+@router.put('/views/{view_id}')
+def update_view(view_id:str,body:ViewPayload,payload:dict=Depends(require_authenticated)):
+    try:
+        if not views.update(str(payload.get('sub') or ''),view_id,body.nombre,body.descripcion,
+                            body.configuracion,body.es_predeterminada):
+            raise HTTPException(404,'Vista no encontrada')
+        return {'ok':True}
+    except ValueError as error:
+        raise HTTPException(422,str(error))
+
+@router.delete('/views/{view_id}')
+def delete_view(view_id:str,payload:dict=Depends(require_authenticated)):
+    if not views.delete(str(payload.get('sub') or ''),view_id):
+        raise HTTPException(404,'Vista no encontrada')
+    return {'ok':True}

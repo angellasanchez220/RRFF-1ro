@@ -382,6 +382,23 @@ def run_migrations():
         "ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS lead_time_dias INTEGER DEFAULT 60",
         "ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS proveedor_habitual TEXT",
         "ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS costo_compra NUMERIC(12,2) DEFAULT 0",
+
+        # ── Analítica: vistas personalizadas por usuario ────────────────────
+        """
+        CREATE TABLE IF NOT EXISTS analytics_vistas (
+            id TEXT PRIMARY KEY,
+            username TEXT NOT NULL REFERENCES usuarios(username) ON DELETE CASCADE,
+            nombre TEXT NOT NULL,
+            descripcion TEXT DEFAULT '',
+            es_predeterminada BOOLEAN NOT NULL DEFAULT FALSE,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            configuracion JSONB NOT NULL DEFAULT '{}'::jsonb,
+            creado_en TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            actualizado_en TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_analytics_vistas_usuario ON analytics_vistas(username, actualizado_en DESC)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_analytics_vista_default ON analytics_vistas(username) WHERE es_predeterminada=TRUE",
     ]
 
 
