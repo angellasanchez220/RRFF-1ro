@@ -969,7 +969,7 @@ def run_transformation(archivos_raw=None):
         resultados["stock_historico_clean.csv"] = None
 
     # -- Resumen final
-    # -- 2j: Hechos analíticos multifuent e (aditivo; no altera planificación)
+    # -- 2j: Hechos analíticos multifuente (aditivo; no altera planificación)
     log.info("--- [2j] Conservando fuentes analíticas monetarias y por tienda ---")
     try:
         from analytics_transformer import build_analytics_sources

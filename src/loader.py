@@ -491,7 +491,7 @@ def run_loading(archivos_proc: dict[str, Path] | None = None) -> dict[str, int]:
         log.warning("transito_clean.csv no encontrado — fact_transito no se carga.")
         resultados[TABLA_FACT_TRANSITO] = 0
 
-    # ── Hechos analíticos multifuent e (tablas independientes por granularidad)
+    # ── Hechos analíticos multifuente (tablas independientes por granularidad)
     for filename, table in ANALYTICS_TABLES.items():
         path = PROC_DIR / filename
         if not path.exists():

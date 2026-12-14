@@ -1,75 +1,50 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
+import { BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { getBaseApiUrl, getToken } from '../api';
+import { buildGlobalFilters, updateCardConfig } from './analyticsState';
 
 const fmt = new Intl.NumberFormat('es-CL', { maximumFractionDigits: 1 });
-const sections = ['Resumen ejecutivo', 'Comercial', 'Productos', 'Inventario', 'Compras e importaciones', 'Maquila', 'Calidad de datos'];
+const money = new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP', maximumFractionDigits: 0 });
+const sections = ['Resumen ejecutivo','Comercial','Productos','Tiendas','Inventario','Forecast','Compras e importaciones','Maquila','Calidad de datos'];
+const metrics = [['sell_out_unidades','Sell Out · unidades'],['sell_out_clp','Sell Out · CLP'],['sell_in_unidades','Sell In · unidades'],['sell_in_clp','Sell In · CLP'],['inventario_unidades','Inventario · unidades'],['inventario_clp','Inventario · CLP'],['transito','Tránsito'],['forecast','Compra sugerida']];
 
-async function fetchAnalytics(resource, filters = null, params = {}) {
-  const q = new URLSearchParams(params).toString();
-  const hasBody = filters !== null && !['metadata', 'quality'].includes(resource);
-  const response = await fetch(`${getBaseApiUrl()}/analytics/${resource}${q ? `?${q}` : ''}`, {
-    method: hasBody ? 'POST' : 'GET',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
-    ...(hasBody ? { body: JSON.stringify(filters) } : {}),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.detail || 'Error al cargar analítica');
-  return data;
+async function analytics(resource, filters=null, params={}, blob=false) {
+  const q=new URLSearchParams(params).toString(), hasBody=filters!==null&&!['metadata','quality'].includes(resource);
+  const response=await fetch(`${getBaseApiUrl()}/analytics/${resource}${q?`?${q}`:''}`,{method:hasBody?'POST':'GET',headers:{'Content-Type':'application/json',Authorization:`Bearer ${getToken()}`},...(hasBody?{body:JSON.stringify(filters)}:{})});
+  if(!response.ok){const e=await response.json().catch(()=>({}));throw new Error(e.detail||'Error al cargar analítica')}
+  return blob?response.blob():response.json();
+}
+function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();URL.revokeObjectURL(url)}
+function formatValue(value,metric=''){return metric.endsWith('_clp')?money.format(value||0):fmt.format(value||0)}
+function Select({value,onChange,children,disabled=false}){return <select value={value} onChange={e=>onChange(e.target.value)} disabled={disabled}>{children}</select>}
+function Card({title,subtitle,children,state='heredado',onReset,onExport}){return <article className="analytics-card"><header><div><h3>{title}</h3><small>{subtitle}</small></div><div className="analytics-actions"><span className={`filter-state ${state}`}>{state}</span>{onReset&&<button onClick={onReset}>↺</button>}{onExport&&<button onClick={onExport}>↓ XLSX</button>}</div></header>{children}</article>}
+
+function RankingCard({filters,defaults,available}){
+  const initial=useMemo(()=>({metric:'sell_out_unidades',dimension:'producto',limit:20,bottom:false,...defaults}),[defaults]);
+  const [config,setConfig]=useState(initial),[data,setData]=useState([]),[source,setSource]=useState(null),[error,setError]=useState('');
+  useEffect(()=>{let active=true;analytics('ranking',filters,config).then(r=>{if(active){setData(r.items||[]);setSource(r.source);setError('')}}).catch(e=>active&&setError(e.message));return()=>{active=false}},[filters,config]);
+  const patch=(key,value)=>setConfig(c=>updateCardConfig(c,key,value));
+  const exportXlsx=()=>analytics('export-xlsx',filters,{metric:config.metric,dimension:config.dimension,mode:'ranking',limit:config.limit},true).then(b=>downloadBlob(b,'Analitica_Ranking.xlsx'));
+  return <Card title={`${config.bottom?'Bottom':'Top'} ${config.dimension}`} subtitle={source?.source?`Fuente: ${source.source}`:'Participación sobre universo completo'} state="personalizado" onReset={()=>setConfig(initial)} onExport={exportXlsx}><div className="card-controls"><Select value={config.metric} onChange={v=>patch('metric',v)}>{metrics.map(([v,l])=><option key={v} value={v} disabled={available?.[v]===false}>{l}{available?.[v]===false?' · no disponible':''}</option>)}</Select><Select value={config.dimension} onChange={v=>patch('dimension',v)}><option value="producto">Producto</option><option value="tienda">Tienda</option><option value="formato">Formato</option><option value="codigo">Código</option></Select><Select value={config.limit} onChange={v=>patch('limit',+v)}>{[5,10,20,50,100].map(n=><option key={n}>{n}</option>)}</Select><button className={config.bottom?'active-control':''} onClick={()=>patch('bottom',!config.bottom)}>{config.bottom?'Bottom':'Top'}</button></div>{error?<div className="analytics-error">{error}</div>:data.length?<ResponsiveContainer width="100%" height={310}><BarChart data={data} layout="vertical" margin={{left:20}}><CartesianGrid strokeDasharray="3 3"/><XAxis type="number"/><YAxis dataKey="descripcion" type="category" width={115} tick={{fontSize:10}}/><Tooltip formatter={v=>formatValue(v,config.metric)}/><Bar dataKey="valor" fill="#83c341" radius={[0,4,4,0]}/></BarChart></ResponsiveContainer>:<div className="analytics-empty">Datos no disponibles para esta combinación.</div>}</Card>
 }
 
-function downloadCsv(name, rows) {
-  const cols = Object.keys(rows[0] || {});
-  const esc = v => `"${String(v ?? '').replaceAll('"', '""')}"`;
-  const csv = [cols.map(esc).join(';'), ...rows.map(r => cols.map(c => esc(r[c])).join(';'))].join('\n');
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' }));
-  a.download = `${name}.csv`; a.click(); URL.revokeObjectURL(a.href);
+function ParetoCard({filters,available}){
+  const initial=useMemo(()=>({metric:'sell_out_clp',dimension:'producto',target:75}),[]),[config,setConfig]=useState(initial),[data,setData]=useState(null);
+  useEffect(()=>{let active=true;analytics('pareto',filters,config).then(r=>active&&setData(r));return()=>{active=false}},[filters,config]);const patch=(k,v)=>setConfig(c=>updateCardConfig(c,k,v));
+  return <Card title="Pareto dinámico" subtitle="Incluye el elemento que alcanza o supera el objetivo" state="personalizado" onReset={()=>setConfig(initial)} onExport={()=>analytics('export-xlsx',filters,{...config,mode:'pareto'},true).then(b=>downloadBlob(b,'Analitica_Pareto.xlsx'))}><div className="card-controls"><Select value={config.metric} onChange={v=>patch('metric',v)}>{metrics.slice(0,6).map(([v,l])=><option key={v} value={v} disabled={available?.[v]===false}>{l}</option>)}</Select><Select value={config.dimension} onChange={v=>patch('dimension',v)}><option value="producto">Producto</option><option value="tienda">Tienda</option><option value="formato">Formato</option></Select><label>{config.target}% <input type="range" min="10" max="100" step="5" value={config.target} onChange={e=>patch('target',+e.target.value)}/></label></div>{data?.items?.length?<><div className="pareto-summary"><b>{data.elementos_incluidos}</b> de {data.elementos_totales} · alcanzado <b>{fmt.format(data.alcanzado_pct)}%</b></div><div className="pareto-list">{data.items.slice(0,15).map(x=><div key={x.id}><span>{x.descripcion}</span><progress max="100" value={x.participacion_acumulada_pct}/><b>{fmt.format(x.participacion_acumulada_pct)}%</b></div>)}</div></>:<div className="analytics-empty">Datos no disponibles.</div>}</Card>
 }
 
-function AnalyticsCard({ title, subtitle, children, rows, status = 'heredado' }) {
-  return <article className="analytics-card">
-    <header><div><h3>{title}</h3><small>{subtitle}</small></div><div className="analytics-actions">
-      <span className={`filter-state ${status}`}>{status}</span>
-      {rows?.length > 0 && <button onClick={() => downloadCsv(title, rows)}>↓ CSV</button>}
-    </div></header>{children}
-  </article>;
-}
+function TrendCard({filters,available}){const[metric,setMetric]=useState('sell_out_clp'),[data,setData]=useState([]);useEffect(()=>{let active=true;analytics('series',filters,{metric,dimension:'periodo'}).then(r=>active&&setData(r.items||[]));return()=>{active=false}},[filters,metric]);return <Card title="Evolución comercial" subtitle="Serie mensual desde la fuente transaccional" state="personalizado"><div className="card-controls"><Select value={metric} onChange={setMetric}>{metrics.slice(0,4).map(([v,l])=><option key={v} value={v} disabled={available?.[v]===false}>{l}</option>)}</Select></div>{data.length?<ResponsiveContainer width="100%" height={300}><LineChart data={data}><CartesianGrid strokeDasharray="3 3"/><XAxis dataKey="descripcion"/><YAxis/><Tooltip formatter={v=>formatValue(v,metric)}/><Line type="monotone" dataKey="valor" stroke="#2d6d9f" strokeWidth={2}/></LineChart></ResponsiveContainer>:<div className="analytics-empty">Serie no disponible.</div>}</Card>}
+function ComparisonCard({filters,available}){const[metric,setMetric]=useState('sell_out_clp'),[mode,setMode]=useState('previous_period'),[data,setData]=useState(null);useEffect(()=>{analytics('comparison',filters,{metric,mode}).then(setData)},[filters,metric,mode]);return <Card title="Comparación temporal" subtitle={data?.warning||'Periodos equivalentes'} state="personalizado"><div className="card-controls"><Select value={metric} onChange={setMetric}>{metrics.slice(0,4).map(([v,l])=><option key={v} value={v} disabled={available?.[v]===false}>{l}</option>)}</Select><Select value={mode} onChange={setMode}><option value="previous_period">Mes anterior</option><option value="previous_year">Mismo mes año anterior</option></Select></div><div className="comparison-grid"><div><span>Actual</span><b>{data?.actual==null?'No disponible':formatValue(data.actual,metric)}</b></div><div><span>Comparado</span><b>{data?.comparado==null?'No disponible':formatValue(data.comparado,metric)}</b></div><div><span>Variación</span><b>{data?.variacion_pct==null?'No calculable':`${fmt.format(data.variacion_pct)}%`}</b></div></div></Card>}
+function Quality({data,metadata}){return <section className="analytics-grid"><Card title="Disponibilidad por fuente" subtitle="Cero no se confunde con dato ausente"><table className="analytics-table"><thead><tr><th>Métrica</th><th>Estado</th><th>Fuente</th></tr></thead><tbody>{Object.entries(metadata?.sources||{}).map(([k,v])=><tr key={k}><td>{k.replaceAll('_',' ')}</td><td className={v.available?'available':'missing'}>{v.available?'Disponible':'No disponible'}</td><td>{v.source}</td></tr>)}</tbody></table></Card><Card title="Calidad consolidada" subtitle="Controles de unicidad y completitud"><p>{data?.records||0} registros · {data?.duplicate_sku??'—'} SKU duplicados · {data?.missing_sku??'—'} SKU vacíos</p><ul>{data?.warnings?.map(x=><li key={x}>{x}</li>)}</ul></Card></section>}
 
-function RankingCard({ filters, mode = 'top', initialMetric = 'sell_out', initialLimit = 20 }) {
-  const [metric, setMetric] = useState(initialMetric), [limit, setLimit] = useState(initialLimit);
-  const [data, setData] = useState([]), [error, setError] = useState('');
-  useEffect(() => { fetchAnalytics('ranking', filters, { dimension: 'producto', metric, limit, bottom: mode === 'bottom' })
-    .then(r => setData(r.items || [])).catch(e => setError(e.message)); }, [filters, metric, limit, mode]);
-  return <AnalyticsCard title={`${mode === 'bottom' ? 'Bottom' : 'Top'} productos`} subtitle="Participación calculada sobre el universo completo" rows={data} status="personalizado">
-    <div className="card-controls"><select value={metric} onChange={e => setMetric(e.target.value)}><option value="sell_out">Sell Out (uds.)</option><option value="inventario">Inventario</option><option value="transito">Tránsito</option><option value="forecast">Compra sugerida</option></select><select value={limit} onChange={e => setLimit(+e.target.value)}>{[5,10,20,50,100].map(n => <option key={n}>{n}</option>)}</select></div>
-    {error ? <div className="analytics-error">{error}</div> : data.length ? <ResponsiveContainer width="100%" height={300}><BarChart data={data} layout="vertical" margin={{left:20}}><CartesianGrid strokeDasharray="3 3"/><XAxis type="number"/><YAxis dataKey="descripcion" type="category" width={110} tick={{fontSize:11}}/><Tooltip formatter={v => fmt.format(v)}/><Bar dataKey="valor" fill="#83c341" radius={[0,4,4,0]}/></BarChart></ResponsiveContainer> : <div className="analytics-empty">Datos no disponibles para esta combinación.</div>}
-  </AnalyticsCard>;
-}
-
-function ParetoCard({ filters }) {
-  const [target, setTarget] = useState(75), [data, setData] = useState(null);
-  useEffect(() => { fetchAnalytics('pareto', filters, { dimension:'producto', metric:'sell_out', target }).then(setData).catch(() => setData(null)); }, [filters, target]);
-  return <AnalyticsCard title="Pareto dinámico" subtitle="Productos necesarios para alcanzar la participación objetivo" rows={data?.items} status="personalizado">
-    <div className="card-controls"><label>Objetivo {target}%</label><input type="range" min="10" max="100" step="5" value={target} onChange={e => setTarget(+e.target.value)}/></div>
-    {data ? <><div className="pareto-summary"><b>{data.elementos_incluidos}</b> de {data.elementos_totales} productos · alcanzado <b>{fmt.format(data.alcanzado_pct)}%</b></div><div className="pareto-list">{data.items.slice(0,15).map(x => <div key={x.id}><span>{x.descripcion}</span><progress max="100" value={x.participacion_acumulada_pct}/><b>{fmt.format(x.participacion_acumulada_pct)}%</b></div>)}</div></> : <div className="analytics-empty">Sin datos positivos para Pareto.</div>}
-  </AnalyticsCard>;
-}
-
-export default function Analytics() {
-  const [metadata, setMetadata] = useState(null), [overview, setOverview] = useState(null), [quality, setQuality] = useState(null);
-  const [section, setSection] = useState(sections[0]), [family, setFamily] = useState(''), [format, setFormat] = useState('');
-  const filters = useMemo(() => ({ ...(family && { familia:[family] }), ...(format && { formato:[format] }) }), [family, format]);
-  const refresh = useCallback(() => { fetchAnalytics('metadata').then(setMetadata); fetchAnalytics('overview', filters).then(setOverview); }, [filters]);
-  useEffect(refresh, [refresh]);
-  useEffect(() => { if (section === 'Calidad de datos') fetchAnalytics('quality').then(setQuality); }, [section]);
-  return <main className="analytics-page">
-    <div className="analytics-title"><div><span>INTELIGENCIA DE NEGOCIOS</span><h1>Analítica</h1><p>Lectura transversal y verificable del Rolling Forecast.</p></div><button onClick={refresh}>↻ Actualizar</button></div>
-    <div className="global-filter-bar"><strong>Filtros globales</strong><label>Familia<select value={family} onChange={e => setFamily(e.target.value)} disabled={!metadata?.fields?.familia}><option value="">Todas</option>{metadata?.options?.familia?.map(x => <option key={x}>{x}</option>)}</select></label><label>Formato<select value={format} onChange={e => setFormat(e.target.value)} disabled={!metadata?.fields?.formato}><option value="">Todos</option>{metadata?.options?.formato?.map(x => <option key={x}>{x}</option>)}</select></label><span className="filter-context">{family || format ? 'Contexto personalizado' : 'Universo completo'} · {overview?.rows ?? 0} registros</span><button onClick={() => {setFamily(''); setFormat('')}}>Limpiar</button></div>
-    <nav className="analytics-tabs">{sections.map(s => <button key={s} className={section===s?'active':''} onClick={() => setSection(s)}>{s}</button>)}</nav>
-    {section === 'Calidad de datos' ? <section className="quality-grid"><AnalyticsCard title="Disponibilidad y calidad" subtitle="Fuente consolidada actual"><dl>{quality && Object.entries(quality.fields || {}).map(([k,v]) => <div key={k}><dt>{k}</dt><dd className={v?'available':'missing'}>{v || 'Datos no disponibles'}</dd></div>)}</dl><p>{quality?.records || 0} registros · {quality?.duplicate_sku ?? '—'} SKU duplicados · {quality?.missing_sku ?? '—'} SKU vacíos</p></AnalyticsCard></section> : <>
-      <section className="kpi-grid">{overview && Object.entries(overview.kpis).map(([k,v]) => <div className="analytics-kpi" key={k}><span>{k.replaceAll('_',' ')}</span><b>{v == null ? 'Datos no disponibles' : fmt.format(v)}</b><small>{v == null ? 'Fuente insuficiente' : 'Fuente: planificacion_sop'}</small></div>)}</section>
-      <section className="analytics-grid"><RankingCard filters={filters}/><RankingCard filters={filters} mode="bottom" initialLimit={10}/><ParetoCard filters={filters}/><AnalyticsCard title="Indicadores pendientes" subtitle="No se inventan valores ausentes"><ul className="availability-list">{overview && Object.entries(overview.availability).map(([k,v]) => <li key={k}><b>{k.replaceAll('_',' ')}</b><span>{v}</span></li>)}</ul></AnalyticsCard></section>
-    </>}
-  </main>;
+export default function Analytics(){
+  const[metadata,setMetadata]=useState(null),[overview,setOverview]=useState(null),[quality,setQuality]=useState(null),[section,setSection]=useState(sections[0]);
+  const[global,setGlobal]=useState({familia:'',formato:'',tienda:'',desde:'',hasta:''}),[sectionMetric,setSectionMetric]=useState('sell_out_unidades');
+  const filters=useMemo(()=>buildGlobalFilters(global),[global]);
+  const refresh=useCallback(()=>{analytics('metadata').then(setMetadata);analytics('overview',filters).then(setOverview)},[filters]);useEffect(refresh,[refresh]);useEffect(()=>{if(section==='Calidad de datos')analytics('quality').then(setQuality)},[section]);
+  const available=useMemo(()=>Object.fromEntries(Object.entries(metadata?.sources||{}).map(([k,v])=>[k,v.available])),[metadata]),set=(k,v)=>setGlobal(g=>({...g,[k]:v}));
+  const sharedDefaults=useMemo(()=>({metric:sectionMetric}),[sectionMetric]),storeDefaults=useMemo(()=>({dimension:'tienda',metric:sectionMetric,limit:10}),[sectionMetric]),bottomDefaults=useMemo(()=>({metric:sectionMetric,bottom:true,limit:10}),[sectionMetric]);
+  const cards=section==='Tiendas'?<><RankingCard key={`store-${sectionMetric}`} filters={filters} defaults={storeDefaults} available={available}/><ParetoCard filters={filters} available={available}/></>:section==='Comercial'?<><TrendCard filters={filters} available={available}/><ComparisonCard filters={filters} available={available}/><RankingCard key={`commercial-${sectionMetric}`} filters={filters} defaults={sharedDefaults} available={available}/><ParetoCard filters={filters} available={available}/></>:<><RankingCard key={`top-${sectionMetric}`} filters={filters} defaults={sharedDefaults} available={available}/><RankingCard key={`bottom-${sectionMetric}`} filters={filters} defaults={bottomDefaults} available={available}/><ParetoCard filters={filters} available={available}/><ComparisonCard filters={filters} available={available}/></>;
+  return <main className="analytics-page"><div className="analytics-title"><div><span>INTELIGENCIA DE NEGOCIOS</span><h1>Analítica</h1><p>Fuentes independientes, filtros heredables y métricas verificables.</p></div><button onClick={refresh}>↻ Actualizar</button></div><div className="global-filter-bar"><strong>Filtros globales</strong><label>Desde<input type="month" value={global.desde.slice(0,7)} onChange={e=>set('desde',e.target.value?e.target.value+'-01':'')}/></label><label>Hasta<input type="month" value={global.hasta.slice(0,7)} onChange={e=>set('hasta',e.target.value?e.target.value+'-01':'')}/></label><label>Familia<Select value={global.familia} onChange={v=>set('familia',v)} disabled={!metadata?.fields?.familia}><option value="">Todas</option>{metadata?.options?.familia?.map(x=><option key={x}>{x}</option>)}</Select></label><label>Tienda<Select value={global.tienda} onChange={v=>set('tienda',v)} disabled={!metadata?.options?.tienda?.length}><option value="">Todas</option>{metadata?.options?.tienda?.map(x=><option key={x}>{x}</option>)}</Select></label><span className="filter-context">{Object.values(global).filter(Boolean).length} filtros activos</span><button onClick={()=>setGlobal({familia:'',formato:'',tienda:'',desde:'',hasta:''})}>Limpiar</button></div><nav className="analytics-tabs">{sections.map(s=><button key={s} className={section===s?'active':''} onClick={()=>setSection(s)}>{s}</button>)}</nav>{section!=='Calidad de datos'&&<div className="section-filter-bar"><strong>Filtro de sección</strong><span>Métrica predeterminada</span><Select value={sectionMetric} onChange={setSectionMetric}>{metrics.map(([v,l])=><option key={v} value={v} disabled={available[v]===false}>{l}</option>)}</Select><small>Las tarjetas pueden sobrescribirla sin afectar a las demás.</small></div>}{section==='Calidad de datos'?<Quality data={quality} metadata={metadata}/>:<><section className="kpi-grid">{overview&&Object.entries(overview.kpis).map(([k,v])=><div className="analytics-kpi" key={k}><span>{k.replaceAll('_',' ')}</span><b>{v==null?'Datos no disponibles':fmt.format(v)}</b><small>{v==null?'Fuente insuficiente':'planificacion_sop'}</small></div>)}</section><section className="analytics-grid">{cards}</section></>}</main>
 }
