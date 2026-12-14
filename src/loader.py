@@ -43,6 +43,11 @@ PROC_DIR  = BASE_DIR / "data" / "processed"
 TABLA_DIM_PRODUCTOS = "dim_productos"
 TABLA_FACT_VENTAS   = "fact_ventas"
 TABLA_FACT_TRANSITO = "fact_transito"
+ANALYTICS_TABLES = {
+    "analytics_sellout_mensual.csv": "analytics_sellout_mensual",
+    "analytics_sellin_mensual.csv": "analytics_sellin_mensual",
+    "analytics_inventario_tienda_mensual.csv": "analytics_inventario_tienda_mensual",
+}
 CHUNK_SIZE          = 500   # filas por lote de inserción
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -486,8 +491,27 @@ def run_loading(archivos_proc: dict[str, Path] | None = None) -> dict[str, int]:
         log.warning("transito_clean.csv no encontrado — fact_transito no se carga.")
         resultados[TABLA_FACT_TRANSITO] = 0
 
+    # ── Hechos analíticos multifuent e (tablas independientes por granularidad)
+    for filename, table in ANALYTICS_TABLES.items():
+        path = PROC_DIR / filename
+        if not path.exists():
+            log.warning("%s no encontrado — se conserva la tabla analítica existente.", filename)
+            continue
+        try:
+            df = _read_processed_csv(filename)
+            count = _load_table(df, table, engine, if_exists="replace")
+            resultados[table] = count
+            with engine.begin() as conn:
+                for col in ("periodo", "sku", "tienda_id"):
+                    if col in df.columns:
+                        conn.execute(text(f'CREATE INDEX IF NOT EXISTS idx_{table}_{col} ON {table} ({col})'))
+        except Exception as exc:
+            # Estas fuentes amplían Analítica, pero no deben invalidar planificación.
+            log.error("Error cargando %s: %s", table, exc)
+            resultados[table] = -1
+
     # ── Verificación final ────────────────────────────────────────────────────
-    _verify_tables(engine, [TABLA_DIM_PRODUCTOS, TABLA_FACT_VENTAS, TABLA_FACT_TRANSITO])
+    _verify_tables(engine, [TABLA_DIM_PRODUCTOS, TABLA_FACT_VENTAS, TABLA_FACT_TRANSITO, *ANALYTICS_TABLES.values()])
 
     # ── Resumen ───────────────────────────────────────────────────────────────
     log.info("RESUMEN DE CARGA:")
@@ -497,7 +521,7 @@ def run_loading(archivos_proc: dict[str, Path] | None = None) -> dict[str, int]:
         else:
             log.warning("  FALLO  %s", tabla)
 
-    fallidos = [t for t, f in resultados.items() if f < 0]
+    fallidos = [t for t, f in resultados.items() if f < 0 and t not in ANALYTICS_TABLES.values()]
     if fallidos:
         raise RuntimeError(
             f"Las siguientes tablas no pudieron cargarse: {fallidos}"

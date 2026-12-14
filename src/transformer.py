@@ -969,6 +969,20 @@ def run_transformation(archivos_raw=None):
         resultados["stock_historico_clean.csv"] = None
 
     # -- Resumen final
+    # -- 2j: Hechos analíticos multifuent e (aditivo; no altera planificación)
+    log.info("--- [2j] Conservando fuentes analíticas monetarias y por tienda ---")
+    try:
+        from analytics_transformer import build_analytics_sources
+        resultados.update(build_analytics_sources(RAW_DIR, PROC_DIR))
+    except Exception as exc:
+        log.error("Error en fuentes analíticas (el pipeline operativo continúa): %s", exc)
+        resultados.update({
+            "analytics_sellout_mensual.csv": None,
+            "analytics_sellin_mensual.csv": None,
+            "analytics_inventario_tienda_mensual.csv": None,
+        })
+
+    # -- Resumen final
     log.info("=" * 60)
     log.info("RESUMEN DE TRANSFORMACION:")
     exitos   = [k for k, v in resultados.items() if v is not None]
