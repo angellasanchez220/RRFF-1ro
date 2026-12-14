@@ -120,3 +120,136 @@ Margen/rentabilidad y tránsito por tienda permanecen bloqueados porque no exist
 - Frontend: filtros globales tipados e independencia inmutable entre tarjetas mediante `node:test`.
 - Build React de producción verificado. El bundle general supera 500 kB (advertencia preexistente); conviene introducir code splitting antes de sumar visualizaciones pesadas.
 - Validación contra PostgreSQL real pendiente porque la instancia local no estaba activa. Debe ejecutarse `src/loader.py` en un entorno con RAW y base disponibles antes de validar totales del servidor.
+
+## Fase 4 - experiencia, personalización y presentación
+
+### Arquitectura de componentes
+
+La interfaz utiliza un único workspace y las mismas fuentes para tres modos:
+
+- **Exploración:** filtros, comparaciones, drill-through, exportaciones y controles de cada tarjeta.
+- **Edición:** catálogo, duplicación, títulos, drag-and-drop, tamaño, ocultamiento, recuperación y persistencia.
+- **Presentación:** pantalla completa, contexto resumido de filtros, fecha de actualización y controles secundarios ocultos.
+
+`analyticsDashboard.js` concentra el catálogo, los presets y las operaciones puras de estado. `Analytics.jsx` conserva los componentes analíticos y compone instancias mediante `instanceId`. Dos tarjetas del mismo tipo no comparten configuración mutable. El layout usa CSS Grid de 12 columnas, HTML5 Drag & Drop y controles de ancho/alto con mínimos definidos por tipo. No se agregó una biblioteca de layout: las APIs nativas cubren el alcance y evitan aumentar el bundle, que continúa por encima de 1,4 MB.
+
+### Catálogo y vistas iniciales
+
+El registro central declara tipo, nombre, descripción, sección, fuente, métricas, dimensiones, filtros, visualizaciones, tamaño inicial/mínimo y configuración predeterminada. Incluye tarjetas ejecutivas, series, ranking, Pareto, comparaciones, contribución, ABC/XYZ, heatmap, forecast, compras, maquila, alertas, calidad y fichas 360.
+
+Las vistas de sistema son inmutables y se reconstruyen desde el catálogo:
+
+- Gerencia.
+- Controller.
+- Comercial.
+- Abastecimiento.
+- Maquila.
+- Personalizada.
+
+Los indicadores sin fuente verificable no fueron agregados para rellenar presets.
+
+### Persistencia de vistas
+
+La migración aditiva `analytics_vistas` almacena únicamente configuración y referencias por usuario autenticado. No contiene resultados comerciales. El esquema incluye:
+
+- `schemaVersion`.
+- Identificador de vista e identificadores únicos de instancia.
+- Filtros globales, de sección e individuales.
+- Layout, visibilidad, preferencias y configuración visual.
+- Fechas de creación y modificación.
+- Vista predeterminada por usuario.
+
+El backend valida unicidad de instancias, máximo de tarjetas, tamaño del JSON, versión compatible y ausencia de campos que intenten incrustar datasets. Una tarjeta desconocida se recupera como “no disponible” sin impedir la carga del resto de la vista.
+
+Endpoints:
+
+- `GET /api/analytics/views`
+- `POST /api/analytics/views`
+- `PUT /api/analytics/views/{view_id}`
+- `DELETE /api/analytics/views/{view_id}`
+
+Las rutas reutilizan JWT y aíslan cada operación por `sub`; no se creó autenticación paralela.
+
+### Interacciones y estado
+
+- Los filtros globales se heredan salvo que una tarjeta declare filtros bloqueados.
+- Los filtros individuales tienen precedencia.
+- El cross-filtering está desactivado inicialmente y solo afecta tarjetas marcadas como vinculadas y fuentes compatibles.
+- El filtro cruzado es temporal, puede limpiarse y no modifica filtros persistentes.
+- Ranking permite Top 5/10/20/50 y Pareto 20/50/75/80/90.
+- Drill-through abre ficha de producto o tienda y permite regresar al dashboard.
+- La expansión vuelve a renderizar la misma instancia controlada y conserva cambios.
+- Las tablas analíticas reutilizables incluyen búsqueda, orden, paginación, total del universo y cantidad visible.
+
+Cada tarjeta mantiene su consulta y estado. Cambiar layout no consulta el backend. Ocultar una tarjeta evita montarla. La duplicación copia preferencias, no datos. Como riesgo pendiente, no existe todavía una capa general de caché con deduplicación y cancelación de red para todas las tarjetas.
+
+### Exportaciones
+
+- XLSX conserva el endpoint existente y sus metadatos.
+- PNG serializa el SVG de la tarjeta, agrega título y renderiza a doble escala. Tarjetas sin SVG informan que deben usar PDF/XLSX.
+- PDF utiliza la impresión estructurada del navegador con estilos `@media print`, saltos por tarjeta, encabezados de tabla repetibles, filtros/controles ocultos y selección de tarjeta o dashboard. No usa una captura única vertical.
+
+La impresión del navegador fue elegida porque conserva texto vectorial y paginación sin introducir dependencias adicionales. La selección final de impresora o “Guardar como PDF” permanece bajo control del usuario.
+
+### Accesibilidad y consistencia
+
+Los modos usan botones etiquetados, `role="dialog"`, foco visible, textos además del color para estados, CLP localizado `es-CL`, fechas localizadas y controles accesibles por teclado. Presentación admite `Escape` y navegación lateral. No se agregaron gráficos 3D ni combinaciones de escalas incompatibles.
+
+### Validación visual de Fase 4
+
+Se utilizó `scripts/dev_analytics_fixture_server.py`, servidor exclusivamente local que sirve el build y respuestas sintéticas aisladas. No conecta ni escribe PostgreSQL.
+
+Validado visualmente en navegador:
+
+- Vista Gerencia y formato CLP.
+- Modo edición y controles de layout.
+- Catálogo y búsqueda.
+- Duplicación: 6 a 7 instancias, conservando aviso de cambios sin guardar.
+- Modo presentación con filtros resumidos y fecha de actualización.
+- Tarjeta expandida.
+- Tablas, gráficos y Pareto con fixtures.
+
+El viewport efectivo permaneció en 2560×1440 pese al override solicitado; por lo tanto no se afirma validación visual de notebook/móvil. Compras, maquila, impresión PDF final y descarga PNG no se consideran validadas visualmente en esta ejecución. Build y CSS responsive sí fueron verificados técnicamente.
+
+### Auditoría de regresión
+
+Se ejecutó la misma suite con el mismo Python 3.14 en la rama y en una extracción limpia de `origin/main`:
+
+| Resultado | `origin/main` | `codex/analytics-bi` |
+|---|---:|---:|
+| Tests ejecutados | 74 | 90 |
+| Fallos funcionales | 4 | 4 |
+| Errores de importación | 5 | 6 |
+
+Los cuatro fallos funcionales coinciden exactamente y son preexistentes:
+
+- `test_02_recent_trend_on_step_change`: ventana 32 fuera de 6/12/18.
+- `test_05_holt_non_seasonal`: predicción `None`.
+- `test_08_window_12m_beats_full_history`: ventana 36 mayor a 18.
+- `test_6_sku_6_a_11_meses`: motivo `no_sellout_data_found` en vez de los motivos esperados.
+
+Los errores de entorno provienen de `fastapi` y `openpyxl` ausentes en el intérprete local. La rama suma `test_analytics_service` al grupo que requiere `openpyxl`; no es un error funcional. No se modificaron pruebas ni fórmulas de Forecast para ocultar estas diferencias.
+
+### Pruebas específicas y limitaciones
+
+Aprobadas:
+
+- Validación backend de configuración: esquema, IDs únicos y prohibición de datos comerciales.
+- Crear/restaurar dashboard de cinco tarjetas.
+- Duplicación e independencia de ranking.
+- Dos Pareto con umbrales independientes.
+- Reordenamiento, tamaño, ocultamiento y recuperación.
+- Filtros bloqueados y cross-filter temporal sin mutación.
+- Recuperación de tarjeta incompatible.
+- ESLint de archivos de Analítica.
+- Build Vite de producción.
+
+No ejecutadas de extremo a extremo por ausencia de PostgreSQL/dependencias o limitación visual:
+
+- Persistencia real después de cerrar y abrir sesión.
+- PDF guardado e inspeccionado página a página.
+- PNG descargado e inspeccionado.
+- Responsive visual en notebook/móvil.
+- Permisos contra usuarios reales de PostgreSQL.
+
+Permanecen como trabajo posterior: caché/deduplicación global de consultas, virtualización de tablas muy extensas, selección libre de columnas, PDF generado completamente en servidor y más tipos alternables de gráficos por tarjeta.
