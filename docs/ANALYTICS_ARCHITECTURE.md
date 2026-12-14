@@ -253,3 +253,15 @@ No ejecutadas de extremo a extremo por ausencia de PostgreSQL/dependencias o lim
 - Permisos contra usuarios reales de PostgreSQL.
 
 Permanecen como trabajo posterior: caché/deduplicación global de consultas, virtualización de tablas muy extensas, selección libre de columnas, PDF generado completamente en servidor y más tipos alternables de gráficos por tarjeta.
+
+## Estabilización de Fase 5
+
+La capa de consultas se extrajo a `analyticsQueryClient.js`. Su caché es global al módulo, pero las claves incorporan una huella del contexto autenticado y la versión de datos. Normaliza filtros, deduplica promesas, clona resultados, aplica TTL, limpia entradas vencidas, permite invalidación explícita y limita los reintentos a fallos transitorios. Las mutaciones de vistas permanecen fuera de esta caché.
+
+El procesamiento reutilizable de tablas se aisló en `analyticsTable.js`; búsqueda, orden y paginación no recalculan participaciones comerciales. Las pruebas de 100, 1.000 y 10.000 filas establecen una línea base antes de considerar virtualización.
+
+La impresión conserva texto/vector y ahora libera las restricciones `100vh/overflow` del shell durante `@media print`. El dashboard validado ocupa tres páginas A4 sin cortar tarjetas. La exportación PNG clona el SVG con un `viewBox` ampliado para evitar recortes de ejes. La página Analítica posee scroll propio dentro del shell y mantiene diseño responsive sin overflow horizontal.
+
+La persistencia reforzó UUID, nombres no vacíos y detección recursiva de datos comerciales incrustados. El backfill exige una marca explícita de aislamiento para `--apply` y el dry-run expone evidencia de fuentes, llaves, periodos y totales.
+
+El estado de preparación, pruebas, riesgos y procedimiento de Fase 5B está en `docs/ANALYTICS_RELEASE_READINESS.md`. No se ejecutó PostgreSQL ni RAW productivo.
