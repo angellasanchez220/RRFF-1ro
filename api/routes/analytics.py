@@ -80,3 +80,9 @@ def forecast_versions(limit:int=Query(20,ge=1,le=200)): return service.forecast_
 @router.get('/forecast-comparison')
 def forecast_comparison(current_version:str|None=None,previous_version:str|None=None):
     return service.forecast_comparison(current_version,previous_version)
+
+@router.get('/purchases')
+def purchases(): return service.purchases_analytics()
+
+@router.get('/maquila')
+def maquila(): return service.maquila_analytics()

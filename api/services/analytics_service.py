@@ -465,3 +465,70 @@ class AnalyticsService:
             '''),{'current':current_version,'previous':previous_version}).mappings().all()
         return {'items':[dict(r) for r in rows], 'available':True,
                 'current_version':current_version,'previous_version':previous_version}
+
+    def purchases_analytics(self):
+        """Lectura analítica de PI/OC; no altera numeración ni estados operativos."""
+        if not self._has_table('ordenes_compra_registro') or not self._has_table('ordenes_compra_detalle'):
+            return {'available':False,'reason':'Tablas de órdenes de compra no disponibles','items':[]}
+        with self.engine.connect() as conn:
+            rows=conn.execute(text('''
+                SELECT d.numero_oc, d.sku, d.codigo_femaco, d.nombre_producto,
+                       d.nombre_familia AS familia, d.cantidad_pedida, d.cantidad_despachada,
+                       d.diferencia, d.estado_entrega, r.etapa, r.estado_oc,
+                       r.fecha_pedido, r.fecha_entrega
+                FROM ordenes_compra_detalle d
+                JOIN ordenes_compra_registro r ON r.id=d.oc_id
+                ORDER BY COALESCE(r.fecha_pedido,r.fecha_entrega) DESC, d.numero_oc, d.sku
+            ''')).mappings().all()
+        items=[dict(r) for r in rows]
+        by_product={}
+        for row in items:
+            key=str(row.get('sku') or row.get('codigo_femaco') or 'Sin código')
+            agg=by_product.setdefault(key,{'id':key,'producto':row.get('nombre_producto'),'familia':row.get('familia'),
+                                           'pedida':0.0,'despachada':0.0,'diferencia':0.0})
+            agg['pedida']+=_finite(row.get('cantidad_pedida')); agg['despachada']+=_finite(row.get('cantidad_despachada'))
+            agg['diferencia']+=_finite(row.get('diferencia'))
+        ranking_rows=sorted(by_product.values(),key=lambda x:x['pedida'],reverse=True)
+        return {'available':True,'source':'ordenes_compra_registro + ordenes_compra_detalle','items':items,
+                'summary':{'orders':len({str(x.get('numero_oc')) for x in items}),
+                           'requested_units':sum(_finite(x.get('cantidad_pedida')) for x in items),
+                           'dispatched_units':sum(_finite(x.get('cantidad_despachada')) for x in items)},
+                'by_product':ranking_rows}
+
+    def maquila_analytics(self):
+        """Necesidad sugerida; no se presenta como producción ejecutada."""
+        if not self._has_table('ordenes_maquila') or not self._has_table('orden_maquila_detalle'):
+            return {'available':False,'reason':'Tablas de maquila no disponibles','items':[]}
+        with self.engine.connect() as conn:
+            rows=conn.execute(text('''
+                SELECT o.numero_oc, o.estado_oc, o.estado_procesamiento, d.sku, d.nombre_producto,
+                       d.cantidad_solicitada, d.cantidad_pendiente, d.cantidad_a_maquilar,
+                       d.es_maquilable, d.estado_analisis,
+                       COALESCE(p.familia,p.categoria,p.subcategoria) AS familia
+                FROM orden_maquila_detalle d
+                JOIN ordenes_maquila o ON o.id=d.orden_id
+                LEFT JOIN dim_productos p ON p.sku=d.sku
+                WHERE o.activa=TRUE
+                ORDER BY d.cantidad_a_maquilar DESC, d.sku
+            ''')).mappings().all()
+            materials=[]
+            if self._has_table('receta_maquila_componentes'):
+                materials=conn.execute(text('''
+                    SELECT c.sku_componente AS sku, c.nombre_componente AS nombre,
+                           SUM(d.cantidad_a_maquilar*c.cantidad_por_unidad) AS requerido,
+                           MAX(m.stock_actual) AS disponible
+                    FROM orden_maquila_detalle d
+                    JOIN receta_maquila_componentes c ON c.receta_id=d.receta_maquila_id
+                    LEFT JOIN materiales_maquila m ON m.sku=c.sku_componente
+                    JOIN ordenes_maquila o ON o.id=d.orden_id
+                    WHERE o.activa=TRUE AND d.cantidad_a_maquilar>0 AND c.tipo_componente='MATERIAL'
+                    GROUP BY c.sku_componente,c.nombre_componente
+                    ORDER BY requerido DESC
+                ''')).mappings().all()
+        items=[dict(r) for r in rows]
+        return {'available':True,'source':'ordenes_maquila + orden_maquila_detalle + recetas','items':items,
+                'materials':[dict(r) for r in materials],
+                'summary':{'suggested_units':sum(_finite(x.get('cantidad_a_maquilar')) for x in items),
+                           'products':len({str(x.get('sku')) for x in items if _finite(x.get('cantidad_a_maquilar'))>0}),
+                           'blocked':sum(not bool(x.get('es_maquilable')) and _finite(x.get('cantidad_pendiente'))>0 for x in items)},
+                'warning':'Necesidad calculada o sugerida; no equivale a maquila efectivamente ejecutada'}

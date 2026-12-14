@@ -111,6 +111,7 @@ Margen/rentabilidad y tránsito por tienda permanecen bloqueados porque no exist
 - `POST /api/analytics/contribution`, `/heatmap`, `/alerts`
 - `GET /api/analytics/product/{sku}`, `/store/{store}`
 - `GET /api/analytics/forecast-versions`, `/forecast-comparison`
+- `GET /api/analytics/purchases`, `/maquila` (consultas analíticas de solo lectura)
 
 ## Pruebas y riesgos
 
