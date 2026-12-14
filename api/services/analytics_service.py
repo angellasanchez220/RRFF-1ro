@@ -14,6 +14,7 @@ from sqlalchemy import inspect
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from io import BytesIO
+from api.services.analytics_advanced import classify_abc, classify_xyz, growth_contribution, build_heatmap
 
 
 FIELD_CANDIDATES = {
@@ -292,3 +293,86 @@ class AnalyticsService:
         for row in metadata: meta.append(row)
         meta.column_dimensions['A'].width=24; meta.column_dimensions['B'].width=80
         out=BytesIO(); wb.save(out); out.seek(0); return out
+
+    def abc(self, metric, filters=None, threshold_a=80, threshold_b=95):
+        fact,source=self.fact_dataset(metric)
+        if fact is None: return {**classify_abc([],threshold_a,threshold_b),'source':source}
+        rows=self._fact_dimension(self._filter_fact(fact,filters or {}),'producto')
+        return {**classify_abc(rows,threshold_a,threshold_b),'source':source}
+
+    def xyz(self, metric='sell_out_unidades', filters=None, threshold_x=.5, threshold_y=1.0, min_periods=6):
+        fact,source=self.fact_dataset(metric)
+        if fact is None or 'periodo' not in fact: return {**classify_xyz([],threshold_x,threshold_y,min_periods),'source':source}
+        scoped=self._filter_fact(fact,filters or {})
+        monthly=scoped.groupby(['sku','periodo'],dropna=False).valor.sum(min_count=1).reset_index()
+        records=[{'id':r.sku,'periodo':str(r.periodo),'valor':r.valor,'missing':pd.isna(r.valor)} for r in monthly.itertuples()]
+        return {**classify_xyz(records,threshold_x,threshold_y,min_periods),'source':source}
+
+    def abc_xyz(self, metric='sell_out_unidades', filters=None, threshold_a=80, threshold_b=95,
+                threshold_x=.5, threshold_y=1.0, min_periods=6):
+        abc=self.abc(metric,filters,threshold_a,threshold_b); xyz=self.xyz(metric,filters,threshold_x,threshold_y,min_periods)
+        xyz_map={x['id']:x for x in xyz['items']}; items=[]
+        for row in abc['items']:
+            x=xyz_map.get(row['id'],{'xyz':'N'}); items.append({**row,**x,'matrix':f"{row['abc']}{x['xyz']}"})
+        summary=[]
+        for a in 'ABC':
+            for x in 'XYZN': summary.append({'cell':f'{a}{x}','skus':sum(i['matrix']==f'{a}{x}' for i in items)})
+        return {'items':items,'summary':summary,'source':abc.get('source')}
+
+    def contribution(self, metric, filters=None, dimension='producto', mode='previous_period'):
+        fact,source=self.fact_dataset(metric)
+        if fact is None or 'periodo' not in fact: return {**growth_contribution([],[]),'source':source}
+        scoped=self._filter_fact(fact,filters or {}); periods=pd.to_datetime(scoped.periodo,errors='coerce')
+        if not periods.notna().any(): return {**growth_contribution([],[]),'source':source}
+        current=periods.max(); previous=current-pd.DateOffset(years=1 if mode=='previous_year' else 0,months=0 if mode=='previous_year' else 1)
+        current_rows=self._fact_dimension(scoped[periods==current],dimension)
+        previous_rows=self._fact_dimension(scoped[periods==previous],dimension)
+        return {**growth_contribution(current_rows,previous_rows),'periodo_actual':str(current.date()),
+                'periodo_anterior':str(previous.date()),'source':source}
+
+    def heatmap(self, metric, filters=None, rows='sku', columns='tienda', limit=30):
+        fact,source=self.fact_dataset(metric)
+        if fact is None: return {**build_heatmap([]),'source':source}
+        scoped=self._filter_fact(fact,filters or {})
+        if rows not in scoped or columns not in scoped: return {**build_heatmap([]),'source':source}
+        records=scoped.groupby([rows,columns],dropna=False).valor.sum(min_count=1).reset_index().to_dict('records')
+        return {**build_heatmap(records,rows,columns,'valor',limit,limit),'source':source}
+
+    def product_detail(self, sku):
+        result={'sku':str(sku),'sources':{},'commercial':{},'inventory':[], 'operational':{}}
+        with self.engine.connect() as conn:
+            if self._has_table('dim_productos'):
+                row=conn.execute(text('SELECT * FROM dim_productos WHERE sku=:sku'),{'sku':str(sku)}).mappings().first()
+                result['identification']=dict(row) if row else None
+            if self._has_table('planificacion_sop'):
+                row=conn.execute(text('SELECT * FROM planificacion_sop WHERE sku=:sku'),{'sku':str(sku)}).mappings().first()
+                result['operational']=dict(row) if row else {}
+        for metric in ('sell_out_unidades','sell_out_clp','sell_in_unidades','sell_in_clp'):
+            data=self.series(metric,{'sku':[str(sku)]}); result['commercial'][metric]=data['items']; result['sources'][metric]=data.get('source')
+        fact,source=self.fact_dataset('inventario_unidades')
+        if fact is not None:
+            inv=self._filter_fact(fact,{'sku':[str(sku)]}); result['inventory']=inv.where(pd.notna(inv),None).to_dict('records')
+        return result
+
+    def store_detail(self, store):
+        result={'store':str(store),'commercial':{},'inventory':[],'sources':{}}
+        for metric in ('sell_out_unidades','sell_out_clp'):
+            data=self.series(metric,{'tienda':[str(store)]}); result['commercial'][metric]=data['items']; result['sources'][metric]=data.get('source')
+        result['top_products']=self.ranked('producto','sell_out_clp',{'tienda':[str(store)]},20,False)['items']
+        fact,_=self.fact_dataset('inventario_unidades')
+        if fact is not None:
+            inv=self._filter_fact(fact,{'tienda':[str(store)]})
+            result['inventory']=inv.where(pd.notna(inv),None).to_dict('records')
+        return result
+
+    def alerts(self, filters=None):
+        df,fields=self.context(filters); alerts=[]; now=datetime.now(timezone.utc).isoformat()
+        for _,row in df.iterrows():
+            sku=str(row.get(fields.get('sku')) or ''); stock=_finite(row.get(fields.get('inventario'))) if fields.get('inventario') else 0
+            sales=_finite(row.get(fields.get('sell_out'))) if fields.get('sell_out') else 0
+            coverage=stock/(sales/4.33) if sales>0 else None
+            if sales>0 and stock<=0: alerts.append({'entity':sku,'indicator':'stock','value':stock,'threshold':0,'reason':'Producto relevante sin inventario','priority':'alta','updated_at':now})
+            elif coverage is not None and coverage<2: alerts.append({'entity':sku,'indicator':'cobertura_semanas','value':coverage,'threshold':2,'reason':'Riesgo de quiebre','priority':'alta','updated_at':now})
+            elif coverage is not None and coverage>16: alerts.append({'entity':sku,'indicator':'cobertura_semanas','value':coverage,'threshold':16,'reason':'Posible sobrestock','priority':'media','updated_at':now})
+            elif sales==0 and stock>0: alerts.append({'entity':sku,'indicator':'sell_out','value':0,'threshold':0,'reason':'Inventario sin movimiento reciente','priority':'media','updated_at':now})
+        return {'items':alerts,'count':len(alerts),'external_notifications':False}

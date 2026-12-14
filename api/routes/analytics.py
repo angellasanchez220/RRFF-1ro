@@ -41,3 +41,32 @@ def export_xlsx(filters: dict = Body(default={}), metric: str = Query('sell_out_
     stream=service.export_xlsx(metric,dimension,filters,mode,limit,target)
     return StreamingResponse(stream,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         headers={'Content-Disposition':'attachment; filename=Analitica_RRFF.xlsx'})
+
+@router.post('/abc')
+def abc(filters: dict=Body(default={}),metric:str=Query('sell_out_clp'),threshold_a:float=80,threshold_b:float=95):
+    return service.abc(metric,filters,threshold_a,threshold_b)
+
+@router.post('/xyz')
+def xyz(filters:dict=Body(default={}),metric:str=Query('sell_out_unidades'),threshold_x:float=.5,threshold_y:float=1,min_periods:int=6):
+    return service.xyz(metric,filters,threshold_x,threshold_y,min_periods)
+
+@router.post('/abc-xyz')
+def abc_xyz(filters:dict=Body(default={}),metric:str=Query('sell_out_unidades'),threshold_a:float=80,threshold_b:float=95,threshold_x:float=.5,threshold_y:float=1,min_periods:int=6):
+    return service.abc_xyz(metric,filters,threshold_a,threshold_b,threshold_x,threshold_y,min_periods)
+
+@router.post('/contribution')
+def contribution(filters:dict=Body(default={}),metric:str=Query('sell_out_clp'),dimension:str=Query('producto'),mode:str=Query('previous_period')):
+    return service.contribution(metric,filters,dimension,mode)
+
+@router.post('/heatmap')
+def heatmap(filters:dict=Body(default={}),metric:str=Query('sell_out_unidades'),rows:str=Query('sku'),columns:str=Query('tienda'),limit:int=Query(30,ge=1,le=100)):
+    return service.heatmap(metric,filters,rows,columns,limit)
+
+@router.get('/product/{sku}')
+def product_detail(sku:str): return service.product_detail(sku)
+
+@router.get('/store/{store}')
+def store_detail(store:str): return service.store_detail(store)
+
+@router.post('/alerts')
+def alerts(filters:dict=Body(default={})): return service.alerts(filters)
