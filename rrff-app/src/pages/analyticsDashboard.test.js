@@ -1,0 +1,11 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createCard,duplicateCard,reorderCards,resizeCard,setCardHidden,serializeDashboard,restoreDashboard,updateCardConfig,effectiveFilters} from './analyticsDashboard.js';
+
+const ids=()=>{let n=0;return()=>`id-${++n}`};
+test('crea cinco tarjetas, ordena, redimensiona y restaura la vista',()=>{const id=ids();let cards=['ranking','pareto','trend','alerts','quality'].map(t=>createCard(t,{},id));cards=reorderCards(cards,'id-5','id-1');cards=cards.map(c=>c.instanceId==='id-1'?resizeCard(c,10,5):c);const restored=restoreDashboard(serializeDashboard({cards}),id);assert.equal(restored.cards.length,5);assert.equal(restored.cards[0].instanceId,'id-5');assert.deepEqual(restored.cards.find(c=>c.instanceId==='id-1').layout,{w:10,h:5})});
+test('duplicar conserva configuración pero mantiene independencia',()=>{const original=createCard('ranking',{config:{metric:'sell_out_clp',limit:20}},()=> 'a');const copy=duplicateCard(original,()=> 'b');const changed=updateCardConfig([original,copy],'b',{metric:'sell_in_unidades',limit:10});assert.equal(changed[0].config.limit,20);assert.equal(changed[1].config.limit,10)});
+test('dos paretos conservan porcentajes independientes',()=>{const a=createCard('pareto',{config:{target:50}},()=> 'a'),b=duplicateCard(a,()=> 'b');const changed=updateCardConfig([a,b],'b',{target:75});assert.equal(changed[0].config.target,50);assert.equal(changed[1].config.target,75)});
+test('filtros bloqueados y cruzados no mutan filtros persistentes',()=>{const card=createCard('ranking',{linked:true,lockedFilters:true,filters:{familia:['F1']}},()=> 'a');const result=effectiveFilters({tienda:['Global'],formato:['X']},card,{tienda:['T1']});assert.deepEqual(result,{tienda:['T1'],familia:['F1']});assert.deepEqual(card.filters,{familia:['F1']})});
+test('ocultar y mostrar no elimina configuración',()=>{const card=createCard('ranking',{config:{limit:50}},()=> 'a');const hidden=setCardHidden([card],'a',true);const shown=setCardHidden(hidden,'a',false);assert.equal(shown[0].config.limit,50);assert.equal(shown[0].hidden,false)});
+test('recupera tarjeta incompatible sin bloquear la vista',()=>{const restored=restoreDashboard({cards:[{instanceId:'old',type:'removed-card'}]},ids());assert.equal(restored.cards[0].unavailable,true)});
