@@ -47,6 +47,12 @@ class AnalyticsRulesTest(unittest.TestCase):
         self.assertEqual(wb['Datos']['B2'].value,1250.5)
         self.assertEqual(wb['Metadata']['A2'].value,'Métrica')
 
+    def test_fact_filters_apply_family_store_and_period_together(self):
+        df=pd.DataFrame([{'sku':'1','familia':'CR','tienda':'A','periodo':'2026-01-01'},
+                         {'sku':'2','familia':'Lineal','tienda':'A','periodo':'2026-01-01'}])
+        result=AnalyticsService._filter_fact(df,{'familia':['CR'],'tienda':['A'],'desde':'2026-01-01'})
+        self.assertEqual(result.sku.tolist(),['1'])
+
 
 if __name__ == '__main__':
     unittest.main()

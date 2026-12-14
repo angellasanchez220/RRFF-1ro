@@ -144,6 +144,14 @@ class AnalyticsService:
             return None, {"metric": metric, "available": False, "reason": f"Falta tabla {table}"}
         with self.engine.connect() as conn:
             df = pd.read_sql(text(f'SELECT * FROM {table}'), conn)
+            if self._has_table('dim_productos') and 'sku' in df:
+                dim = pd.read_sql(text('SELECT sku, familia, categoria, subcategoria, formato FROM dim_productos'), conn)
+                dim['sku'] = dim['sku'].fillna('').astype(str).str.strip()
+                dim = dim.drop_duplicates('sku', keep='last')
+                missing = [c for c in ('familia','categoria','subcategoria','formato') if c not in df]
+                if missing:
+                    df['sku'] = df['sku'].fillna('').astype(str).str.strip()
+                    df = df.merge(dim[['sku',*missing]], on='sku', how='left', validate='many_to_one')
         df["valor"] = pd.to_numeric(df.get(value_col), errors="coerce")
         return df, {"metric": metric, "available": True, "source": table,
                     "value_column": value_col, "kind": kind}
@@ -152,7 +160,7 @@ class AnalyticsService:
     def _filter_fact(df, filters):
         result=df.copy()
         mapping={"sku":"sku","codigo":"codigo_femaco","tienda":"tienda",
-                 "tienda_id":"tienda_id","formato":"formato"}
+                 "tienda_id":"tienda_id","familia":"familia","formato":"formato"}
         for key,col in mapping.items():
             values=(filters or {}).get(key)
             if values and col in result:
