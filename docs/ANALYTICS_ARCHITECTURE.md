@@ -42,7 +42,7 @@ Los archivos RAW operacionales se encuentran fuera de Git. La auditoría estruct
 | Sell Out CLP | Implementada | `analytics_sellout_mensual.venta_neta` | Facturación real según archivo Matrix |
 | Sell In unidades | Implementada | `analytics_sellin_mensual.unidades` | Usa unidades confirmadas |
 | Sell In CLP | Implementada | `analytics_sellin_mensual.monto_neto` | Mantiene separado de Sell Out |
-| Tienda/local | Implementada | `tienda_id`, `tienda` en hechos analíticos | Depende de ejecutar nuevamente loader |
+| Tienda/local | Implementada | `tienda_id`, `tienda` en hechos analíticos | Depende del backfill histórico separado |
 | Inventario tienda | Implementada | `analytics_inventario_tienda_mensual.stock_fisico` | Snapshot, nunca suma meses |
 | Valor inventario | Implementada | `valor_stock` | Valor reportado en origen; no revaloriza historia |
 | Precio histórico | Disponible | `precio` en snapshot de inventario | No se usa para inventar ventas históricas |
@@ -119,7 +119,7 @@ Margen/rentabilidad y tránsito por tienda permanecen bloqueados porque no exist
 - Transformación: conservación de tienda, dinero y unidades informadas/confirmadas sin duplicar agregados.
 - Frontend: filtros globales tipados e independencia inmutable entre tarjetas mediante `node:test`.
 - Build React de producción verificado. El bundle general supera 500 kB (advertencia preexistente); conviene introducir code splitting antes de sumar visualizaciones pesadas.
-- Validación contra PostgreSQL real pendiente porque la instancia local no estaba activa. Debe ejecutarse `src/loader.py` en un entorno con RAW y base disponibles antes de validar totales del servidor.
+- Validación contra PostgreSQL real pendiente. El loader operativo no carga hechos históricos; debe ejecutarse el backfill separado y protegido antes de validar esos totales.
 
 ## Fase 4 - experiencia, personalización y presentación
 

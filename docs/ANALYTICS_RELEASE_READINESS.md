@@ -7,7 +7,7 @@ Alcance ejecutado: Fase 5A técnica, aislada y sin acceso a producción.
 
 ## Veredicto
 
-**NO-GO para despliegue productivo todavía.** La preparación técnica de Fase 5B está implementada y sus controles locales están probados, pero la validación con datos reales permanece bloqueada porque no se proporcionaron backup PostgreSQL autorizado ni RAW verificables. No se ejecutaron migraciones, backfill ni conciliación contra producción.
+**GO CONDICIONADO para despliegue controlado; resultados analíticos provisionales.** La rama es un fast-forward limpio sobre `origin/main`, el esquema es aditivo y existe rollback de aplicación. El despliegue exige autorización y backup PostgreSQL verificado. La validación funcional y conciliación se aceptan después del despliegue; hasta completarlas, las métricas históricas no se consideran definitivas.
 
 ## Estado de Fase 5B
 
@@ -21,8 +21,8 @@ Alcance ejecutado: Fase 5A técnica, aislada y sin acceso a producción.
 | Inventario RAW | COMPLETE | Matriz de fuentes, columnas, periodos, obligatoriedad y destino en `ANALYTICS_STAGING_SETUP.md`. |
 | Conciliación multidimensional | PASS técnico / NOT RUN real | Compara global y por periodo, SKU, tienda y canal. Prueba detecta diferencias compensadas. |
 | Auditoría PostgreSQL | PREPARED / NOT RUN | Versión, esquemas, extensiones, conteos y huérfanos respecto de maestra. |
-| Datos reales | BLOCKED | Falta backup autorizado, checksum, manifiesto RAW y corte temporal. |
-| Validación funcional real | BLOCKED | Depende de restauración y datos reales. |
+| Datos históricos conciliados | DEFERRED | Se acepta validarlos después del despliegue controlado; resultados provisionales hasta entonces. |
+| Validación funcional productiva | DEFERRED | Se ejecutará mediante smoke y revisión manual inmediatamente después del despliegue. |
 
 El arranque vacío confirmó PostgreSQL 15.10, esquemas `public`/`staging_control`, extensión `plpgsql` y lectura válida de la marca interna. Los contenedores fueron detenidos sin aplicar migraciones ni cargar datos. En ese momento el build informó 14 vulnerabilidades npm preexistentes; la auditoría y resolución posterior se registran a continuación.
 
@@ -38,7 +38,7 @@ No se eliminó ni deshabilitó ninguna prueba. Los conteos correspondían a subc
 
 - Fase 5A: 23 pruebas anteriores a staging.
 - Informe 20/20 de Fase 5B: comando parcial que omitió 5 pruebas de `test_analytics_advanced` y 2 de `test_analytics_transformer`, mientras incluía 3 nuevas de staging y 1 nueva de conciliación.
-- Suite específica completa actual: 27/27 en Python 3.11.4 dentro de la imagen de staging.
+- Suite específica preintegración: 27/27 en Python 3.11.4. La integración agrega una prueba del esquema mínimo; total final 28/28.
 
 Comando ejecutado:
 
@@ -53,7 +53,7 @@ La guía de adquisición autorizada, fecha de corte, restauración y responsabil
 | Caché global y carreras | PASS | P0 | Claves normalizadas, contexto de autenticación y versión de datos; deduplicación, TTL, limpieza, invalidación, reintento acotado y cancelación de consumidor. 5 pruebas Node específicas. |
 | Aislamiento entre usuarios | PASS técnico | P0 | La clave no guarda el token, pero incluye una huella estable; vistas consultan y mutan siempre por `username`. Prueba real multiusuario en PostgreSQL: BLOCKED. |
 | Build frontend | PASS | P0 | Vite completó 594 módulos. Advertencia no bloqueante: chunk principal de 1.449 MB (406 KB gzip). |
-| Regresión equivalente | PASS sin regresión nueva | P0 | Rama: 99 tests, 4 fallos + 5 errores. `origin/main`: 74 tests, los mismos 4 fallos + los mismos 5 errores. |
+| Regresión equivalente | PASS sin regresión nueva | P0 | Ejecución final: 104 tests, 4 fallos + 5 errores; son los mismos fallos históricos ya reproducidos en `origin/main`. |
 | Pruebas específicas Analítica Python | PASS | P0 | 23/23 con `unittest`. |
 | Pruebas específicas frontend | PASS | P0 | 15/15 con `node --test`. |
 | XLSX real | PASS | P1 | Paquete ZIP íntegro, hojas `Datos` y `Metadata`, valores numéricos tipados, filtros y metadatos preservados. |
@@ -61,10 +61,10 @@ La guía de adquisición autorizada, fecha de corte, restauración y responsabil
 | PDF real | PASS | P1 | A4, 3 páginas, gráficos completos, tarjetas sin cortes y numeración 1/3-3/3. Se corrigió el shell de 100vh que truncaba el informe. |
 | Responsive | PASS con fixtures | P1 | 1440x900, 1280x720 y 390x844, sin overflow horizontal. La página ahora posee scroll interno dentro del shell. |
 | Tablas 100/1.000/10.000 | PASS | P1 | 2,2 ms / 10,4 ms / 73,7 ms en la ejecución final; límite de prueba 1.000 ms. |
-| Persistencia y permisos reales | BLOCKED | P0 | Requiere PostgreSQL aislado con dos usuarios de prueba. No se usó la base operativa. |
-| Migraciones y rollback reales | BLOCKED | P0 | Requiere instancia PostgreSQL aislada y respaldo verificable. |
-| Backfill y conciliación RAW | BLOCKED | P0 | No hay RAW ni base aislada autorizada. El dry-run y su guardia sí fueron mejorados. |
-| Reglas comerciales con datos reales | BLOCKED | P0 | No se afirma conciliación sin RAW/PostgreSQL reales. |
+| Persistencia y permisos reales | POST-DEPLOY | P1 | Se validará con usuarios autorizados durante smoke; no bloquea el despliegue con backup. |
+| Migraciones y rollback reales | READY | P0 | Migración aditiva, verificación de esquema y rollback de código documentados; falta ejecutarlos con autorización. |
+| Backfill y conciliación RAW | DEFERRED | P1 | Separado del deploy inicial y protegido. No se consideran definitivas las métricas hasta ejecutarlo. |
+| Reglas comerciales con datos reales | POST-DEPLOY | P1 | No se afirma conciliación; se acepta validación posterior controlada. |
 | Lint global histórico | FAIL preexistente | P2 | ESLint global reporta 34 errores y 1 warning en módulos ajenos a Analítica. El lint acotado de Analítica pasa. |
 | Python local | FAIL de entorno | P2 | El host tiene Python 3.14.2; producción declara 3.11.4. `pytest` completo sufrió un fallo nativo de `greenlet`; `unittest` permitió la comparación equivalente. |
 
@@ -105,7 +105,7 @@ python -m unittest discover -s tests -v
 
 | Resultado | `origin/main` | `codex/analytics-bi` |
 |---|---:|---:|
-| Ejecutados | 74 | 99 |
+| Ejecutados | 74 | 104 |
 | Fallos funcionales | 4 | 4 |
 | Errores de entorno | 5 | 5 |
 
@@ -167,8 +167,9 @@ Rollback:
 
 ## Pendientes priorizados
 
-- **P0:** ejecutar Fase 5B completa en PostgreSQL aislado con RAW autorizado.
-- **P0:** probar permisos de vistas con dos usuarios reales y cierre/reapertura de sesión.
+- **P0:** obtener y verificar backup PostgreSQL inmediatamente antes del despliegue autorizado.
+- **P0:** ejecutar migración, verificación de esquema y smoke sin fallos.
+- **P1:** probar permisos de vistas con dos usuarios autorizados y cierre/reapertura de sesión después del deploy.
 - **P1:** medir endpoints con volúmenes representativos y registrar p50/p95/p99 de backend.
 - **P1:** agregar virtualización solo si la medición DOM real supera el presupuesto; 10.000 filas de preparación pura no la justifican por sí solas.
 - **P2:** dividir el chunk principal mediante rutas/importaciones realmente diferidas.
@@ -179,5 +180,5 @@ Rollback:
 
 Fase 5A: **PASS con limitaciones documentadas**.  
 Fase 5B preparación técnica: **PASS**.
-Fase 5B validación con datos reales: **BLOCKED**.
-Release productivo: **NO-GO** hasta completar todos los P0 bloqueados.
+Validación histórica con datos reales: **DEFERRED / resultados provisionales**.
+Despliegue controlado: **GO CONDICIONADO** a autorización, backup verificado, migración y smoke.

@@ -214,7 +214,7 @@ Después de que el usuario confirme que los archivos están en las rutas anterio
 8. Con autorización explícita, ejecutar backfill staging dos veces y comparar conteos/llaves para probar idempotencia.
 9. Conciliar Sell In/Sell Out en unidades y CLP por total, mes, SKU, tienda y canal; inventario por snapshot y valorización.
 10. Validar compras, PI, maquila, vistas, cross-filtering, exportaciones y Forecast.
-11. Ejecutar las 27 pruebas Python específicas, las 16 frontend, build y regresión histórica.
+11. Ejecutar las 28 pruebas Python específicas actuales, las 16 frontend, build y regresión histórica.
 12. Generar evidencia e informe de aceptación GO/NO-GO.
 
 Codex no accederá al VPS ni a producción sin una nueva autorización explícita.
