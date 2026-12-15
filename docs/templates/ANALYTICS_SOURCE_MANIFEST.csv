@@ -1,0 +1,7 @@
+nombre_archivo,patron,fuente,periodo_desde,periodo_hasta,ruta_origen,tamano_bytes,sha256,modificado_utc,obligatorio,estado_corte,observaciones
+sellout_historico.csv,sellout_historico.csv,Matrix Sell Out,,,,,,,SI,,
+sellin_historico.csv,sellin_historico.csv,Matrix Sell In,,,,,,,SI,,
+estado_inventario_hc.csv,estado_inventario_hc.csv,Matrix Inventario,,,,,,,SI,,
+maestro_productos.csv,maestro_productos.csv,Maestra Matrix,,,,,,,CONDICIONAL,,
+ventas_semanales.csv,ventas_semanales.csv,Matrix Ventas Semanales,,,,,,,CONDICIONAL,,
+control_embarques.csv,control_embarques.csv,Control manual embarques,,,,,,,CONDICIONAL,,

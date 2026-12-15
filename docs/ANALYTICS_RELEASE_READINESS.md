@@ -24,7 +24,29 @@ Alcance ejecutado: Fase 5A técnica, aislada y sin acceso a producción.
 | Datos reales | BLOCKED | Falta backup autorizado, checksum, manifiesto RAW y corte temporal. |
 | Validación funcional real | BLOCKED | Depende de restauración y datos reales. |
 
-El arranque vacío confirmó PostgreSQL 15.10, esquemas `public`/`staging_control`, extensión `plpgsql` y lectura válida de la marca interna. Los contenedores fueron detenidos sin aplicar migraciones ni cargar datos. El build de npm informó 14 vulnerabilidades transitivas (1 baja, 4 moderadas, 8 altas y 1 crítica); pertenecen al árbol bloqueado existente y deben analizarse antes de un GO, sin ejecutar correcciones automáticas que puedan cambiar comportamiento.
+El arranque vacío confirmó PostgreSQL 15.10, esquemas `public`/`staging_control`, extensión `plpgsql` y lectura válida de la marca interna. Los contenedores fueron detenidos sin aplicar migraciones ni cargar datos. En ese momento el build informó 14 vulnerabilidades npm preexistentes; la auditoría y resolución posterior se registran a continuación.
+
+## Auditoría npm posterior
+
+La comparación confirmó que `origin/main` y el commit `ac702d4` compartían exactamente el mismo `package-lock.json`; las 14 vulnerabilidades eran preexistentes. Trece correspondían exclusivamente a dependencias de desarrollo. La única dependencia afectada presente en el bundle era `xlsx@0.18.5`, utilizada para leer y generar PI.
+
+Se aplicaron correcciones compatibles sin `--force`: Vite 8.4.4, ESLint 10.17.0 y transitivas corregidas. SheetJS se actualizó al tarball oficial fijo `0.20.3`; se agregó una prueba de creación, serialización, reapertura y parseo de PI. Resultado: `npm audit` y `npm audit --omit=dev` reportan 0 vulnerabilidades, 16/16 pruebas frontend pasan y el build de 594 módulos finaliza correctamente. Detalle completo: `docs/ANALYTICS_NPM_SECURITY_AUDIT.md`.
+
+## Reconciliación del conteo Python
+
+No se eliminó ni deshabilitó ninguna prueba. Los conteos correspondían a subconjuntos distintos:
+
+- Fase 5A: 23 pruebas anteriores a staging.
+- Informe 20/20 de Fase 5B: comando parcial que omitió 5 pruebas de `test_analytics_advanced` y 2 de `test_analytics_transformer`, mientras incluía 3 nuevas de staging y 1 nueva de conciliación.
+- Suite específica completa actual: 27/27 en Python 3.11.4 dentro de la imagen de staging.
+
+Comando ejecutado:
+
+```text
+python -m unittest tests.test_analytics_advanced tests.test_analytics_backfill tests.test_analytics_reconcile tests.test_analytics_service tests.test_analytics_staging tests.test_analytics_transformer tests.test_analytics_views -v
+```
+
+La guía de adquisición autorizada, fecha de corte, restauración y responsabilidades está en `docs/ANALYTICS_DATA_ACQUISITION_RUNBOOK.md`.
 
 | Área | Estado | Severidad | Evidencia / decisión |
 |---|---|---:|---|
