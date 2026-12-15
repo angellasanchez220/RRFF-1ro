@@ -44,3 +44,5 @@ data/*.db
 *.zip
 .env.*
 !.env.example
+!deploy/staging/.env.example
+data/staging/

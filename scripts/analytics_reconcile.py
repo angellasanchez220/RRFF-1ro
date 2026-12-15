@@ -23,6 +23,46 @@ SOURCES = {
     "analytics_inventario_tienda_mensual": (transform_inventory, ["periodo", "sku", "tienda_id"], ["stock_fisico", "valor_stock"]),
 }
 
+BREAKDOWNS = {
+    "analytics_sellout_mensual": ["periodo", "sku", "tienda_id", "canal"],
+    "analytics_sellin_mensual": ["periodo", "sku", "tienda_id"],
+    "analytics_inventario_tienda_mensual": ["periodo", "sku", "tienda_id"],
+}
+
+
+def compare_breakdowns(expected: pd.DataFrame, actual: pd.DataFrame, dimensions: list[str],
+                       values: list[str], tolerance: float = .01) -> dict:
+    """Concilia cada dimensión sin ocultar diferencias dentro del total global."""
+    result = {}
+    for dimension in dimensions:
+        if dimension not in expected or dimension not in actual:
+            result[dimension] = {"ok": False, "status": "dimension_unavailable"}
+            continue
+        available = [value for value in values if value in expected and value in actual]
+        source = expected.groupby(dimension, dropna=False)[available].sum(min_count=1)
+        database = actual.groupby(dimension, dropna=False)[available].sum(min_count=1)
+        joined = source.join(database, how="outer", lsuffix="_source", rsuffix="_database")
+        mismatches = []
+        for index, row in joined.iterrows():
+            differences = {}
+            for value in available:
+                source_value = row.get(f"{value}_source")
+                database_value = row.get(f"{value}_database")
+                if pd.isna(source_value) or pd.isna(database_value):
+                    differences[value] = None
+                else:
+                    differences[value] = float(database_value - source_value)
+            if any(diff is None or abs(diff) > tolerance for diff in differences.values()):
+                mismatches.append({"key": str(index), "differences": differences})
+        result[dimension] = {
+            "source_groups": int(len(source)),
+            "database_groups": int(len(database)),
+            "mismatch_count": len(mismatches),
+            "mismatch_samples": mismatches[:20],
+            "ok": not mismatches,
+        }
+    return result
+
 
 def compare_frames(expected: pd.DataFrame, actual: pd.DataFrame, keys: list[str],
                    values: list[str], tolerance: float = .01) -> dict:
@@ -71,8 +111,15 @@ def reconcile(raw_dir: Path, tolerance: float = .01) -> list[dict]:
                 except Exception as error:
                     report.append({"table": table, "ok": False, "status": "table_unavailable", "error": str(error)})
                     continue
-                report.append({"table": table, "status": "compared",
-                               **compare_frames(expected, actual, keys, values, tolerance)})
+                comparison = compare_frames(expected, actual, keys, values, tolerance)
+                breakdowns = compare_breakdowns(
+                    expected, actual, BREAKDOWNS[table], values, tolerance
+                )
+                comparison["breakdowns"] = breakdowns
+                comparison["ok"] = comparison["ok"] and all(
+                    item["ok"] for item in breakdowns.values()
+                )
+                report.append({"table": table, "status": "compared", **comparison})
     finally:
         engine.dispose()
     return report

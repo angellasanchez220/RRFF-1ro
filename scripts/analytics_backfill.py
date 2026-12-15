@@ -1,7 +1,6 @@
 """Backfill seguro de hechos analíticos. No aplica cambios sin --apply."""
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -11,6 +10,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from src.analytics_transformer import transform_sellin, transform_sellout, transform_inventory
 from src.loader import ANALYTICS_TABLES, _build_engine, _upsert_analytics_rows
+from scripts.analytics_staging_guard import inspect_target, require_isolated_database
 
 BUILDERS = {
     "analytics_sellout_mensual.csv": transform_sellout,
@@ -19,9 +19,12 @@ BUILDERS = {
 }
 
 def plan_backfill(raw_dir: Path, apply: bool = False):
-    if apply and os.getenv("ANALYTICS_ISOLATED_DB") != "1":
-        raise RuntimeError("--apply exige ANALYTICS_ISOLATED_DB=1 y una base PostgreSQL aislada verificada")
+    if apply:
+        # Falla antes de intentar siquiera abrir una conexión no acreditada.
+        inspect_target()
     engine = _build_engine() if apply else None
+    if engine is not None:
+        require_isolated_database(engine)
     report=[]
     for filename,builder in BUILDERS.items():
         df=builder(raw_dir)

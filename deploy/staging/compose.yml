@@ -1,0 +1,67 @@
+name: ${COMPOSE_PROJECT_NAME:-rrff-analytics-staging}
+
+services:
+  postgres:
+    image: postgres:15.10-alpine
+    environment:
+      POSTGRES_DB: ${STAGING_DB_NAME:-rrff_analytics_staging}
+      POSTGRES_USER: ${STAGING_DB_USER:-rrff_staging}
+      POSTGRES_PASSWORD: ${STAGING_DB_PASSWORD:?definir STAGING_DB_PASSWORD}
+    ports:
+      - "127.0.0.1:${STAGING_DB_PORT:-55432}:5432"
+    volumes:
+      - analytics_staging_pgdata:/var/lib/postgresql/data
+      - ./init:/docker-entrypoint-initdb.d:ro
+      - ${STAGING_BACKUP_DIR:-../../data/staging/backups}:/backups:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${STAGING_DB_USER:-rrff_staging} -d ${STAGING_DB_NAME:-rrff_analytics_staging}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ../..
+      dockerfile: deploy/staging/Dockerfile.backend
+    environment:
+      RRFF_ENV: staging
+      ANALYTICS_ISOLATED_DB: "1"
+      ANALYTICS_STAGING_MARKER: ${ANALYTICS_STAGING_MARKER:-RRFF_ANALYTICS_STAGING_V1}
+      DATABASE_URL: postgresql+psycopg2://${STAGING_DB_USER:-rrff_staging}:${STAGING_DB_PASSWORD}@postgres:5432/${STAGING_DB_NAME:-rrff_analytics_staging}
+      ADMIN_USER: ${STAGING_ADMIN_USER:-staging-admin}
+      ADMIN_PASS: ${STAGING_ADMIN_PASSWORD:?definir STAGING_ADMIN_PASSWORD}
+      JWT_SECRET: ${STAGING_SECRET_KEY:?definir STAGING_SECRET_KEY}
+      FRONTEND_URL: http://localhost:${STAGING_FRONTEND_PORT:-55173}
+      STAGING_API_URL: http://127.0.0.1:8000/api
+      STAGING_ADMIN_USER: ${STAGING_ADMIN_USER:-staging-admin}
+      STAGING_ADMIN_PASSWORD: ${STAGING_ADMIN_PASSWORD:?definir STAGING_ADMIN_PASSWORD}
+    ports:
+      - "127.0.0.1:${STAGING_BACKEND_PORT:-58000}:8000"
+    volumes:
+      - ${STAGING_RAW_DIR:-../../data/staging/raw}:/app/data/raw:ro
+      - ${STAGING_EVIDENCE_DIR:-../../data/staging/evidence}:/app/evidence
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  frontend:
+    build:
+      context: ../..
+      dockerfile: deploy/staging/Dockerfile.frontend
+      args:
+        VITE_API_URL: http://localhost:${STAGING_BACKEND_PORT:-58000}
+    ports:
+      - "127.0.0.1:${STAGING_FRONTEND_PORT:-55173}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  analytics_staging_pgdata:
+    name: ${COMPOSE_PROJECT_NAME:-rrff-analytics-staging}_pgdata

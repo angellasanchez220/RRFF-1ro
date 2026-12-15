@@ -1,7 +1,7 @@
 import unittest
 import pandas as pd
 
-from scripts.analytics_reconcile import compare_frames
+from scripts.analytics_reconcile import compare_breakdowns, compare_frames
 
 
 class AnalyticsReconcileTest(unittest.TestCase):
@@ -17,6 +17,13 @@ class AnalyticsReconcileTest(unittest.TestCase):
         result=compare_frames(source,database,['periodo','sku'],['valor'])
         self.assertFalse(result['ok'])
         self.assertEqual(result['extra_keys_in_database'],1)
+
+    def test_breakdown_detects_offsetting_differences(self):
+        expected = pd.DataFrame({"sku": ["A", "B"], "unidades": [10, 20]})
+        actual = pd.DataFrame({"sku": ["A", "B"], "unidades": [11, 19]})
+        report = compare_breakdowns(expected, actual, ["sku"], ["unidades"])
+        self.assertFalse(report["sku"]["ok"])
+        self.assertEqual(report["sku"]["mismatch_count"], 2)
 
 
 if __name__=='__main__': unittest.main()
