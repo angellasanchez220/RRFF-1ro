@@ -547,24 +547,11 @@ def run_loading(archivos_proc: dict[str, Path] | None = None) -> dict[str, int]:
         log.warning("transito_clean.csv no encontrado — fact_transito no se carga.")
         resultados[TABLA_FACT_TRANSITO] = 0
 
-    # ── Hechos analíticos multifuente (tablas independientes por granularidad)
-    for filename, table in ANALYTICS_TABLES.items():
-        path = PROC_DIR / filename
-        if not path.exists():
-            log.warning("%s no encontrado — se conserva la tabla analítica existente.", filename)
-            continue
-        try:
-            df = _read_processed_csv(filename)
-            summary = _upsert_analytics_rows(df, table, engine)
-            resultados[table] = summary.get("table_rows_after", summary["rows"])
-            with engine.begin() as conn:
-                for col in ("periodo", "sku", "tienda_id"):
-                    if col in df.columns:
-                        conn.execute(text(f'CREATE INDEX IF NOT EXISTS idx_{table}_{col} ON {table} ({col})'))
-        except Exception as exc:
-            # Estas fuentes amplían Analítica, pero no deben invalidar planificación.
-            log.error("Error cargando %s: %s", table, exc)
-            resultados[table] = -1
+    # La carga histórica queda fuera del loader operativo. El único camino de
+    # escritura es analytics_backfill.py, que exige una base aislada marcada.
+    log.info(
+        "Carga histórica analítica omitida. Usar analytics_backfill.py en una ejecución separada y autorizada."
+    )
 
     # ── Verificación final ────────────────────────────────────────────────────
     _verify_tables(engine, [TABLA_DIM_PRODUCTOS, TABLA_FACT_VENTAS, TABLA_FACT_TRANSITO, *ANALYTICS_TABLES.values()])
