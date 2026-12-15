@@ -265,3 +265,13 @@ La impresión conserva texto/vector y ahora libera las restricciones `100vh/over
 La persistencia reforzó UUID, nombres no vacíos y detección recursiva de datos comerciales incrustados. El backfill exige una marca explícita de aislamiento para `--apply` y el dry-run expone evidencia de fuentes, llaves, periodos y totales.
 
 El estado de preparación, pruebas, riesgos y procedimiento de Fase 5B está en `docs/ANALYTICS_RELEASE_READINESS.md`. No se ejecutó PostgreSQL ni RAW productivo.
+
+## Entorno aislado de Fase 5B
+
+La topología reproducible se define en `deploy/staging/compose.yml`: PostgreSQL, FastAPI y frontend/nginx comparten una red exclusiva y publican puertos únicamente en loopback. El volumen PostgreSQL, el proyecto Compose y las credenciales son independientes. RAW y backups se montan en modo lectura; la evidencia posee un volumen de escritura separado.
+
+`scripts/analytics_staging_guard.py` constituye la frontera de seguridad para operaciones analíticas mutables. Verifica identidad lógica del entorno, URL de destino, nombre seguro y una marca consultada dentro de `staging_control.environment_guard`. `analytics_backfill.py` aplica esta validación antes de crear el engine y nuevamente contra la base conectada. Esta barrera no reemplaza la autorización humana ni convierte una copia en productiva.
+
+`scripts/staging_pipeline.ps1` ordena preflight, restauración sobre esquema público vacío, auditoría, migración, dry-run, aplicación confirmada, repetición, conciliación, regresión y smoke. `scripts/analytics_staging_audit.py` es de solo lectura y registra versión, esquemas, extensiones, conteos y huérfanos respecto de la maestra. La conciliación ahora compara además por periodo, SKU, tienda y canal disponible para detectar diferencias que se compensen en el total.
+
+El procedimiento, inventario de RAW y requisitos de la administradora están en `docs/ANALYTICS_STAGING_SETUP.md`. Los resultados comerciales permanecen pendientes hasta recibir y restaurar backup/RAW autorizados.

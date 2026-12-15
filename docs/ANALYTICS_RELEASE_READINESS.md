@@ -1,13 +1,30 @@
-# Analítica - Release Readiness (Fase 5)
+# Analítica - Release Readiness (Fase 5B)
 
-Fecha de evaluación: 2026-12-14  
+Fecha de evaluación: 2026-12-15
 Rama: `codex/analytics-bi`  
 Base comparada: `origin/main`  
 Alcance ejecutado: Fase 5A técnica, aislada y sin acceso a producción.
 
 ## Veredicto
 
-**NO-GO para despliegue productivo todavía.** La implementación de Fase 5A queda estable en el entorno aislado, sin regresiones nuevas detectadas, pero la Fase 5B permanece bloqueada porque no se proporcionó un PostgreSQL aislado con copia verificable de los RAW. No se ejecutaron migraciones, backfill ni conciliación contra producción.
+**NO-GO para despliegue productivo todavía.** La preparación técnica de Fase 5B está implementada y sus controles locales están probados, pero la validación con datos reales permanece bloqueada porque no se proporcionaron backup PostgreSQL autorizado ni RAW verificables. No se ejecutaron migraciones, backfill ni conciliación contra producción.
+
+## Estado de Fase 5B
+
+| Entregable | Estado | Evidencia |
+|---|---|---|
+| Compose aislado | PASS técnico | PostgreSQL 15.10, Python 3.11.4, Node 22/nginx; puertos loopback y volumen propio. Configuración, build de ambas imágenes y arranque temporal de PostgreSQL aprobados. |
+| Credenciales/variables aisladas | PREPARED | `.env.example` sin secretos; `.env.staging`, backup, RAW y evidencia excluidos de Git. |
+| Guardia anti-producción | PASS técnico | Verifica entorno, flag, host, nombre de base y marca interna PostgreSQL. Casos permitido/bloqueados cubiertos por tests. |
+| Backup autorizado | PREPARED / NOT RUN | Script exige `-Authorized`, variables `PG*` y `PGPASSFILE`; no contiene destino ni contraseña. |
+| Restauración | PREPARED / NOT RUN | Verifica formato con `pg_restore --list` y exige esquema público vacío. |
+| Inventario RAW | COMPLETE | Matriz de fuentes, columnas, periodos, obligatoriedad y destino en `ANALYTICS_STAGING_SETUP.md`. |
+| Conciliación multidimensional | PASS técnico / NOT RUN real | Compara global y por periodo, SKU, tienda y canal. Prueba detecta diferencias compensadas. |
+| Auditoría PostgreSQL | PREPARED / NOT RUN | Versión, esquemas, extensiones, conteos y huérfanos respecto de maestra. |
+| Datos reales | BLOCKED | Falta backup autorizado, checksum, manifiesto RAW y corte temporal. |
+| Validación funcional real | BLOCKED | Depende de restauración y datos reales. |
+
+El arranque vacío confirmó PostgreSQL 15.10, esquemas `public`/`staging_control`, extensión `plpgsql` y lectura válida de la marca interna. Los contenedores fueron detenidos sin aplicar migraciones ni cargar datos. El build de npm informó 14 vulnerabilidades transitivas (1 baja, 4 moderadas, 8 altas y 1 crítica); pertenecen al árbol bloqueado existente y deben analizarse antes de un GO, sin ejecutar correcciones automáticas que puedan cambiar comportamiento.
 
 | Área | Estado | Severidad | Evidencia / decisión |
 |---|---|---:|---|
@@ -87,11 +104,11 @@ Errores idénticos y preexistentes: cinco módulos históricos importan `api.db`
 - Fixtures: `scripts/dev_analytics_fixture_server.py`; no accede a PostgreSQL.
 - La validación mediante navegador integrado no pudo alcanzar el `localhost` del sandbox. La validación efectiva se hizo con Edge headless contra un fixture local del host y produjo cero errores de consola.
 
-## Procedimiento de Fase 5B (no ejecutado)
+## Procedimiento de Fase 5B (preparado, no ejecutado con datos reales)
 
 Prerequisitos obligatorios:
 
-1. Crear PostgreSQL temporal, sin conectividad hacia producción.
+1. Copiar `deploy/staging/.env.example`, cambiar secretos y crear PostgreSQL temporal mediante Compose, sin conectividad hacia producción.
 2. Restaurar un backup anonimizado o autorizado y registrar checksum, fecha y origen.
 3. Copiar RAW a un directorio aislado de solo lectura y registrar checksums.
 4. Verificar que host, puerto y nombre de base no correspondan a producción.
@@ -99,8 +116,11 @@ Prerequisitos obligatorios:
 6. Ejecutar dry-run y revisar duplicados, nulos, periodos, totales y volumen.
 7. Solo después: definir `ANALYTICS_ISOLATED_DB=1` y ejecutar `--apply`.
 8. Repetir el apply para demostrar idempotencia.
-9. Ejecutar `analytics_reconcile.py` y conciliar por fuente, periodo, SKU, tienda y métrica.
-10. Destruir la instancia temporal al cerrar la evidencia.
+9. Ejecutar `analytics_reconcile.py` y conciliar por fuente, periodo, SKU, tienda, canal y métrica.
+10. Ejecutar auditoría de compras, PI, maquila, relaciones y duplicidades; luego los flujos funcionales.
+11. Conservar evidencia y retirar la instancia mediante un procedimiento autorizado; no hay borrado automático en los scripts.
+
+Los comandos exactos, requisitos administrativos y matriz RAW están en `docs/ANALYTICS_STAGING_SETUP.md`.
 
 ## Plan futuro de despliegue y rollback
 
@@ -136,5 +156,6 @@ Rollback:
 ## Criterio de salida
 
 Fase 5A: **PASS con limitaciones documentadas**.  
-Fase 5B: **BLOCKED**.  
+Fase 5B preparación técnica: **PASS**.
+Fase 5B validación con datos reales: **BLOCKED**.
 Release productivo: **NO-GO** hasta completar todos los P0 bloqueados.
