@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Body, Query, Depends, HTTPException
+from fastapi import APIRouter, Body, Query, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 from fastapi.responses import StreamingResponse
 from api.db import engine
@@ -17,7 +17,11 @@ class ViewPayload(BaseModel):
     es_predeterminada: bool = False
 
 @router.get('/metadata')
-def metadata(): return service.metadata()
+def metadata(response: Response):
+    result = service.metadata()
+    response.headers['Cache-Control'] = 'no-store, max-age=0'
+    response.headers['X-Analytics-Data-Version'] = result['data_version']
+    return result
 
 @router.post('/overview')
 def overview(filters: dict = Body(default={})): return service.overview(filters)

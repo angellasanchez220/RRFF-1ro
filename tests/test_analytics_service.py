@@ -1,5 +1,6 @@
 import unittest
 import pandas as pd
+from sqlalchemy import create_engine
 from openpyxl import load_workbook
 from io import BytesIO
 from api.services.analytics_service import AnalyticsService, apply_filters, compare_periods, pareto, ranking, resolve_fields
@@ -52,6 +53,67 @@ class AnalyticsRulesTest(unittest.TestCase):
                          {'sku':'2','familia':'Lineal','tienda':'A','periodo':'2026-01-01'}])
         result=AnalyticsService._filter_fact(df,{'familia':['CR'],'tienda':['A'],'desde':'2026-01-01'})
         self.assertEqual(result.sku.tolist(),['1'])
+
+
+class AnalyticsHistoricalSourceTest(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine('sqlite:///:memory:')
+        pd.DataFrame([
+            {'sku':'SKU-1','codigo_femaco':'F-1','producto':'Producto 1','tienda_id':'10',
+             'tienda':'Tienda Norte','zona':'Norte','canal':'Retail','periodo':'2026-10-01',
+             'unidades':12,'venta_neta':120000},
+            {'sku':'SKU-1','codigo_femaco':'F-1','producto':'Producto 1','tienda_id':'20',
+             'tienda':'Tienda Sur','zona':'Sur','canal':'Retail','periodo':'2026-11-01',
+             'unidades':8,'venta_neta':80000},
+        ]).to_sql('analytics_sellout_mensual', self.engine, index=False)
+        pd.DataFrame([
+            {'sku':'SKU-1','nombre_producto':'Producto 1','total_4_sem_verificado':20,
+             'stock_actual':5,'transito':0,'compra_sugerida':0}
+        ]).to_sql('planificacion_sop', self.engine, index=False)
+        pd.DataFrame([
+            {'sku':'SKU-1','familia':'Familia 1','categoria':'Categoría 1',
+             'subcategoria':'Subcategoría 1','formato':'CR'}
+        ]).to_sql('dim_productos', self.engine, index=False)
+        self.service = AnalyticsService(self.engine)
+
+    def test_metadata_checks_rows_periods_and_store_dimension(self):
+        metadata = self.service.metadata()
+        source = metadata['sources']['sell_out_unidades']
+        self.assertTrue(source['available'])
+        self.assertTrue(source['store_dimension_available'])
+        self.assertEqual(source['rows'], 2)
+        self.assertEqual(source['distinct_stores'], 2)
+        self.assertEqual(str(source['period_from']), '2026-10-01')
+        self.assertEqual(str(source['period_to']), '2026-11-01')
+        self.assertEqual(metadata['options']['tienda'], ['Tienda Norte', 'Tienda Sur'])
+        self.assertEqual(len(metadata['data_version']), 16)
+
+    def test_store_ranking_redirects_operational_sell_out_to_history(self):
+        result = self.service.ranked('tienda', 'sell_out', {}, 10)
+        self.assertEqual(result['requested_metric'], 'sell_out')
+        self.assertEqual(result['metric'], 'sell_out_unidades')
+        self.assertEqual([item['id'] for item in result['items']], ['Tienda Norte', 'Tienda Sur'])
+        self.assertEqual([item['valor'] for item in result['items']], [12, 8])
+
+    def test_store_filter_uses_same_identifier_returned_by_ranking(self):
+        result = self.service.ranked('tienda', 'sell_out', {'tienda':['Tienda Sur']}, 10)
+        self.assertEqual(len(result['items']), 1)
+        self.assertEqual(result['items'][0]['id'], 'Tienda Sur')
+
+    def test_existing_but_empty_table_is_not_reported_as_available(self):
+        pd.DataFrame(columns=['periodo','sku','tienda','unidades','venta_neta']).to_sql(
+            'analytics_sellout_mensual', self.engine, index=False, if_exists='replace')
+        source = self.service.metadata()['sources']['sell_out_unidades']
+        self.assertFalse(source['available'])
+        self.assertIn('no contiene filas', source['reason'])
+
+    def test_data_version_changes_when_historical_values_change(self):
+        previous = self.service.metadata()['data_version']
+        with self.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE analytics_sellout_mensual SET unidades = 99 WHERE tienda = 'Tienda Norte'")
+        current = self.service.metadata()['data_version']
+        self.assertNotEqual(previous, current)
 
 
 if __name__ == '__main__':

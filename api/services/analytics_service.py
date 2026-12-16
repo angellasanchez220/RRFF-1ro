@@ -8,6 +8,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 import math
+import hashlib
+import json
 import pandas as pd
 from sqlalchemy import text
 from sqlalchemy import inspect
@@ -136,13 +138,80 @@ class AnalyticsService:
     def _has_table(self, table):
         return inspect(self.engine).has_table(table)
 
+    def _source_status(self, metric: str) -> dict:
+        """Comprueba contenido real; una tabla vacía nunca es 'disponible'."""
+        definition = SOURCE_DEFS.get(metric)
+        if not definition:
+            return {"metric": metric, "available": False, "reason": "Métrica no configurada"}
+        table, value_col, kind = definition
+        inspector = inspect(self.engine)
+        if not inspector.has_table(table):
+            return {"metric": metric, "available": False, "source": table,
+                    "column": value_col, "kind": kind, "reason": f"Falta tabla {table}"}
+        columns = {column["name"] for column in inspector.get_columns(table)}
+        required = {"periodo", "sku", value_col}
+        missing = sorted(required - columns)
+        if missing:
+            return {"metric": metric, "available": False, "source": table,
+                    "column": value_col, "kind": kind,
+                    "reason": f"Faltan columnas requeridas: {', '.join(missing)}",
+                    "columns": sorted(columns)}
+        store_expr = "0"
+        if "tienda" in columns:
+            store_expr = "COUNT(DISTINCT NULLIF(TRIM(CAST(tienda AS TEXT)), ''))"
+        elif "tienda_id" in columns:
+            store_expr = "COUNT(DISTINCT NULLIF(TRIM(CAST(tienda_id AS TEXT)), ''))"
+        with self.engine.connect() as conn:
+            row = conn.execute(text(f"""
+                SELECT COUNT(*) AS rows,
+                       COUNT("{value_col}") AS value_rows,
+                       COALESCE(SUM("{value_col}"), 0) AS value_total,
+                       COUNT(DISTINCT NULLIF(TRIM(CAST(sku AS TEXT)), '')) AS distinct_skus,
+                       MIN(periodo) AS period_from,
+                       MAX(periodo) AS period_to,
+                       {store_expr} AS distinct_stores
+                FROM "{table}"
+            """)).mappings().one()
+        evidence = dict(row)
+        available = int(evidence.get("rows") or 0) > 0 and int(evidence.get("value_rows") or 0) > 0
+        store_available = int(evidence.get("distinct_stores") or 0) > 0
+        reason = None
+        if not available:
+            reason = "La tabla existe, pero no contiene filas con valores utilizables"
+        return {"metric": metric, "available": available, "source": table,
+                "column": value_col, "kind": kind, "store_dimension_available": store_available,
+                "columns": sorted(columns), "reason": reason, **evidence}
+
+    @staticmethod
+    def _data_version(sources: dict) -> str:
+        payload = {metric: {key: status.get(key) for key in
+                   ("source", "rows", "value_rows", "value_total", "period_from", "period_to", "distinct_stores")}
+                   for metric, status in sources.items()}
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+    def _metric_for_dimension(self, dimension: str, metric: str) -> str:
+        """Las dimensiones no presentes en S&OP se sirven desde hechos reales."""
+        if dimension != "tienda":
+            return metric
+        alternatives = {
+            "sell_out": ("sell_out_unidades", "sell_out_clp"),
+            "inventario": ("inventario_unidades", "inventario_clp"),
+        }.get(metric)
+        if not alternatives:
+            return metric
+        for candidate in alternatives:
+            if self._source_status(candidate).get("store_dimension_available"):
+                return candidate
+        return alternatives[0]
+
     def fact_dataset(self, metric: str):
         definition = SOURCE_DEFS.get(metric)
         if not definition:
             return None, None
         table, value_col, kind = definition
-        if not self._has_table(table):
-            return None, {"metric": metric, "available": False, "reason": f"Falta tabla {table}"}
+        status = self._source_status(metric)
+        if not status.get("available"):
+            return None, status
         with self.engine.connect() as conn:
             df = pd.read_sql(text(f'SELECT * FROM {table}'), conn)
             if self._has_table('dim_productos') and 'sku' in df:
@@ -154,8 +223,7 @@ class AnalyticsService:
                     df['sku'] = df['sku'].fillna('').astype(str).str.strip()
                     df = df.merge(dim[['sku',*missing]], on='sku', how='left', validate='many_to_one')
         df["valor"] = pd.to_numeric(df.get(value_col), errors="coerce")
-        return df, {"metric": metric, "available": True, "source": table,
-                    "value_column": value_col, "kind": kind}
+        return df, {**status, "value_column": value_col, "kind": kind}
 
     @staticmethod
     def _filter_fact(df, filters):
@@ -181,7 +249,10 @@ class AnalyticsService:
         if not cols: return []
         work=df.copy()
         for c in cols: work[c]=work[c].fillna('Sin clasificación').astype(str)
-        work["_id"]=work[cols[0]]
+        # Para tienda el identificador navegable debe ser el nombre que aceptan
+        # filtros y ficha 360, no el código interno tienda_id.
+        id_col = "tienda" if dimension == "tienda" and "tienda" in cols else cols[0]
+        work["_id"]=work[id_col]
         work["_description"]=work[cols[-1]]
         grouped=work.groupby(["_id","_description"],dropna=False)["valor"].sum(min_count=1).reset_index()
         return [{"id":str(r["_id"]),"descripcion":str(r["_description"]),"valor":_finite(r["valor"])}
@@ -206,15 +277,16 @@ class AnalyticsService:
             col = fields.get(key)
             options[key] = sorted(df[col].dropna().astype(str).unique().tolist()) if col else []
         enabled = {k: bool(v) for k, v in fields.items()}
-        sources={metric:{"available":self._has_table(table),"source":table,"column":column,"kind":kind}
-                 for metric,(table,column,kind) in SOURCE_DEFS.items()}
+        sources={metric:self._source_status(metric) for metric in SOURCE_DEFS}
         for dimension,table in (("tienda","analytics_sellout_mensual"),):
-            if self._has_table(table):
+            columns = set(sources.get("sell_out_unidades", {}).get("columns") or [])
+            if sources.get("sell_out_unidades", {}).get("store_dimension_available") and "tienda" in columns:
                 with self.engine.connect() as conn:
                     vals=conn.execute(text(f"SELECT DISTINCT tienda FROM {table} WHERE tienda IS NOT NULL AND tienda <> '' ORDER BY tienda")).scalars().all()
                 options[dimension]=list(vals)
         return {"fields": fields, "metrics_available": enabled, "sources":sources,"options": options,
-                "rows": len(df), "updated_at": datetime.now(timezone.utc).isoformat()}
+                "rows": len(df), "data_version": self._data_version(sources),
+                "updated_at": datetime.now(timezone.utc).isoformat()}
 
     def overview(self, filters=None):
         df, fields = self.context(filters)
@@ -288,17 +360,22 @@ class AnalyticsService:
         }
 
     def ranked(self, dimension, metric, filters=None, limit=20, bottom=False):
+        requested_metric = metric
+        metric = self._metric_for_dimension(dimension, metric)
         if metric in SOURCE_DEFS:
             fact,source=self.fact_dataset(metric)
-            if fact is None: return {"items":[],"dimension":dimension,"metric":metric,"source":source}
+            if fact is None: return {"items":[],"dimension":dimension,"metric":metric,
+                                     "requested_metric":requested_metric,"source":source}
             scoped=self._snapshot_scope(self._filter_fact(fact,filters or {}),source,filters)
             rows=self._fact_dimension(scoped,dimension)
-            return {"items":ranking(rows,limit,bottom),"dimension":dimension,"metric":metric,"source":source}
+            return {"items":ranking(rows,limit,bottom),"dimension":dimension,"metric":metric,
+                    "requested_metric":requested_metric,"source":source}
         df, fields = self.context(filters)
         return {"items": ranking(aggregate_dimension(df, dimension, metric, fields), limit, bottom),
-                "dimension": dimension, "metric": metric}
+                "dimension": dimension, "metric": metric, "requested_metric": requested_metric}
 
     def pareto(self, dimension, metric, filters=None, target=75):
+        metric = self._metric_for_dimension(dimension, metric)
         if metric in SOURCE_DEFS:
             fact,source=self.fact_dataset(metric)
             if fact is None: return {**pareto([],target),"source":source}
