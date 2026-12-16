@@ -298,8 +298,15 @@ def _upsert_analytics_rows(df: pd.DataFrame, tabla: str, engine, dry_run: bool =
             extra = [c for c in work.columns if c not in db_cols]
             if extra:
                 raise RuntimeError(f"{tabla}: columnas no migradas {extra}")
+            key_columns = ", ".join(f'"{key}"' for key in keys)
+            conn.execute(text(
+                f'CREATE UNIQUE INDEX IF NOT EXISTS "ux_{tabla}_natural" '
+                f'ON "{tabla}" ({key_columns})'
+            ))
             work.to_sql(staging, conn, if_exists="replace", index=False, chunksize=CHUNK_SIZE, method="multi")
-            join = " AND ".join(f't."{k}" IS NOT DISTINCT FROM s."{k}"' for k in keys)
+            # Las claves se normalizan arriba a valores no nulos; igualdad
+            # directa permite que PostgreSQL use el índice natural en recargas.
+            join = " AND ".join(f't."{k}" = s."{k}"' for k in keys)
             conn.execute(text(f'DELETE FROM "{tabla}" t USING "{staging}" s WHERE {join}'))
             cols = ", ".join(f'"{c}"' for c in work.columns)
             conn.execute(text(f'INSERT INTO "{tabla}" ({cols}) SELECT {cols} FROM "{staging}"'))
