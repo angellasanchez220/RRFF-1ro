@@ -13,6 +13,11 @@ from sqlalchemy import text
 from api.db import engine
 from api.routes.auth import decode_token, _get_auth_header
 from api.routes.kardex import registrar_movimiento_kardex
+from api.services.costing_inventory import (
+    consume_fifo_db,
+    create_maquila_output_lot,
+    record_pending_maquila_valuation,
+)
 
 router = APIRouter()
 
@@ -1092,6 +1097,7 @@ def liquidar_orden(id: int, body: dict = Body(...), authorization: str = Header(
             # 3. Descontar insumos en materiales_maquila (teórico + mermas) + Kardex
             insumos_usados = []
             insumos_mermados_list = []
+            costo_materiales_item = Decimal('0')
 
             for mat in m.get("materiales", []):
                 mat_sku = str(mat["sku"]).strip().upper()
@@ -1113,6 +1119,7 @@ def liquidar_orden(id: int, body: dict = Body(...), authorization: str = Header(
 
                 total_costo_liquidado += costo_tot_consumo
                 total_costo_merma += costo_tot_merma
+                costo_materiales_item += costo_tot_consumo + costo_tot_merma
 
                 cant_total_mat = float(mat_qty) + merma_mat_qty
                 saldo_nuevo_mat = max(0.0, saldo_ant_mat - cant_total_mat)
@@ -1170,7 +1177,7 @@ def liquidar_orden(id: int, body: dict = Body(...), authorization: str = Header(
                 })
 
             # 4. Registrar en historial de liquidaciones con campos de mermas
-            conn.execute(text("""
+            liquidacion_id = conn.execute(text("""
                 INSERT INTO maquila_liquidaciones_historial (
                     orden_id, numero_oc, sku_producido, cantidad_producida, 
                     sku_origen, cantidad_origen_usada, detalles_insumos_json, 
@@ -1179,7 +1186,7 @@ def liquidar_orden(id: int, body: dict = Body(...), authorization: str = Header(
                 ) VALUES (
                     :oid, :oc, :sprod, :cprod, :sorig, :corig, :ijson, :ctot, :obs, :user,
                     :m_insumos, :m_prod, :c_merma, :motivo_m
-                )
+                ) RETURNING id
             """), {
                 "oid": id,
                 "oc": oc.numero_oc,
@@ -1195,7 +1202,56 @@ def liquidar_orden(id: int, body: dict = Body(...), authorization: str = Header(
                 "m_prod": float(cant_merma_prod),
                 "c_merma": float(total_costo_merma),
                 "motivo_m": motivo_merma
-            })
+            }).scalar_one()
+
+            # 5. Valorización por lotes: sólo una liquidación confirmada llega a
+            # este punto. La necesidad/sugerencia de maquila nunca consume FIFO.
+            costo_adicional_por_sku = body.get("costos_adicionales_destino") or {}
+            costo_adicional_item = Decimal(str(costo_adicional_por_sku.get(sku_prod, 0) or 0))
+            fifo = None
+            if sku_orig:
+                fifo = consume_fifo_db(
+                    conn,
+                    sku=sku_orig,
+                    quantity=cant_total_orig,
+                    reference_type="LIQUIDACION_MAQUILA",
+                    reference_id=str(liquidacion_id),
+                    idempotency_key=f"maquila-source:{liquidacion_id}:{sku_orig}",
+                    user=user,
+                    movement_type="MAQUILA_SALIDA",
+                )
+            detail_costeo = {
+                "order_id": id,
+                "source_sku": sku_orig,
+                "source_quantity": str(cant_total_orig),
+                "source_cost": str((fifo or {}).get("cost", "0")),
+                "source_movements": (fifo or {}).get("movements", []),
+                "materials_cost": str(costo_materiales_item),
+                "additional_cost": str(costo_adicional_item),
+                "destination_sku": sku_prod,
+                "destination_quantity": str(cant_a_maq),
+            }
+            if fifo and Decimal(str(fifo.get("shortage", 0))) == 0:
+                costeo_transformacion = create_maquila_output_lot(
+                    conn,
+                    liquidation_id=liquidacion_id,
+                    sku=sku_prod,
+                    quantity=Decimal(str(cant_a_maq)),
+                    total_cost=Decimal(str(fifo["cost"])) + costo_materiales_item + costo_adicional_item,
+                    received_at=datetime.now().date(),
+                    user=user,
+                    source_detail=detail_costeo,
+                )
+            else:
+                detail_costeo["pending_quantity"] = str((fifo or {}).get("shortage", cant_total_orig))
+                costeo_transformacion = record_pending_maquila_valuation(
+                    conn,
+                    liquidation_id=liquidacion_id,
+                    source_cost=Decimal(str((fifo or {}).get("cost", 0))),
+                    materials_cost=costo_materiales_item,
+                    additional_cost=costo_adicional_item,
+                    detail=detail_costeo,
+                )
 
             items_liquidados.append({
                 "sku_producido": sku_prod,
@@ -1204,10 +1260,11 @@ def liquidar_orden(id: int, body: dict = Body(...), authorization: str = Header(
                 "cantidad_origen": float(cant_orig_usada),
                 "insumos": insumos_usados,
                 "mermas_insumos": insumos_mermados_list,
-                "merma_producto": float(cant_merma_prod)
+                "merma_producto": float(cant_merma_prod),
+                "costeo_lotes": costeo_transformacion,
             })
 
-        # 5. Actualizar estado de la orden a 'Liquidada'
+        # 6. Actualizar estado de la orden a 'Liquidada'
         conn.execute(text("""
             UPDATE ordenes_maquila
             SET estado_procesamiento = 'Liquidada',
