@@ -547,6 +547,22 @@ def run_loading(archivos_proc: dict[str, Path] | None = None) -> dict[str, int]:
                         )
                         if r.fetchone():
                             updated_inv += 1
+                    # La fuente Matrix se trata como snapshot parcial: la
+                    # ausencia de un SKU nunca implica stock cero.
+                    if inspect(engine).has_table("inventario_snapshots"):
+                        from api.services.costing_inventory import create_inventory_snapshot
+                        snapshot = create_inventory_snapshot(
+                            conn,
+                            content=inv_path.read_bytes(),
+                            filename=inv_path.name,
+                            rows=[{"sku": str(row["sku"]), "quantity": row[stk_col]} for _, row in df_inv.iterrows()],
+                            user="MATRIX_SYNC",
+                            source="MATRIX",
+                            partial=True,
+                        )
+                        log.info("  snapshot Matrix: %s", snapshot["id"])
+                    else:
+                        log.warning("  tablas de snapshots aún no disponibles; se conserva la carga operacional")
                 log.info("  stock_act desde matrix: %d SKUs actualizados", updated_inv)
             else:
                 log.warning("  inventario_stock_clean.csv no tiene columnas sku/stock esperadas")

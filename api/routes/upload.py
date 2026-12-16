@@ -443,6 +443,18 @@ async def upload_inventario(
                     updated += 1
                 else:
                     no_match.append(row["sku"])
+            # El snapshot se confirma en la misma transacción que el stock.
+            # Repetir exactamente el mismo archivo no crea otra conciliación.
+            from api.services.costing_inventory import create_inventory_snapshot
+            snapshot = create_inventory_snapshot(
+                conn,
+                content=contents,
+                filename=file.filename,
+                rows=[{"sku": str(row["sku"]), "quantity": row["stock_act"]} for _, row in sub.iterrows()],
+                user=str(payload.get("sub") or ""),
+                source="EXCEL_INVENTARIO",
+                partial=False,
+            )
     except Exception as db_err:
         raise HTTPException(500, f"Error actualizando el inventario: {db_err}")
 
@@ -460,6 +472,7 @@ async def upload_inventario(
         "sin_match": len(no_match),
         "sin_match_skus": no_match[:10],
         "preview": preview,
+        "snapshot": snapshot,
         "aviso": (
             f"ATENCION: {len(no_match)} SKUs del archivo no existen en la Maestra. "
             "Sube primero la Maestra y luego el Inventario."
