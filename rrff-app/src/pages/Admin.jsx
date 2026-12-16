@@ -14,6 +14,7 @@ const PERMS_LIST = [
   { key: 'can_upload_transito',   label: 'Subir OC/Tránsito' },
   { key: 'can_edit_obs',          label: 'Editar Observaciones' },
   { key: 'can_manage_oc',         label: 'Gestionar Embarques' },
+  { key: 'can_manage_costeo',     label: 'Gestionar Costeo y Lotes' },
   { key: 'can_manage_users',      label: 'Gestionar Usuarios' },
 ];
 

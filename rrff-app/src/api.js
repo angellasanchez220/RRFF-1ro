@@ -101,6 +101,75 @@ function authHeaders() {
   };
 }
 
+function authOnlyHeaders() {
+  return { 'Authorization': `Bearer ${getToken()}` };
+}
+
+export async function fetchCosteoSummary() {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/summary`, { headers: authHeaders() }), 'No fue posible cargar Costeo');
+}
+
+export async function fetchCosteoOperations(params = {}) {
+  const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value));
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations?${query}`, { headers: authHeaders() }), 'No fue posible cargar los costeos');
+}
+
+export async function fetchCosteoOperation(id) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}`, { headers: authHeaders() }), 'No fue posible cargar el costeo');
+}
+
+export async function previewCosteoDocuments(pl, invoice) {
+  const form = new FormData(); form.append('packing_list', pl); form.append('invoice', invoice);
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/preview`, { method: 'POST', headers: authOnlyHeaders(), body: form }), 'No fue posible interpretar los documentos');
+}
+
+export async function createCosteoOperation(body) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations`, { method: 'POST', headers: authHeaders(), body: JSON.stringify(body) }), 'No fue posible crear el costeo');
+}
+
+export async function uploadCosteoDocument(operationId, type, file, blockId = '') {
+  const form = new FormData(); form.append('tipo', type); form.append('file', file); if (blockId) form.append('block_id', blockId);
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${operationId}/documents`, { method: 'POST', headers: authOnlyHeaders(), body: form }), 'No fue posible guardar el documento');
+}
+
+export async function saveCosteoPayments(id, rows) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}/payments`, { method: 'PUT', headers: authHeaders(), body: JSON.stringify(rows) }), 'No fue posible guardar los pagos');
+}
+
+export async function saveCosteoExpenses(id, rows) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}/expenses`, { method: 'PUT', headers: authHeaders(), body: JSON.stringify(rows) }), 'No fue posible guardar los gastos');
+}
+
+export async function calculateCosteo(id, exchangeRate = null) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}/calculate`, { method: 'POST', headers: authHeaders(), body: JSON.stringify({ exchange_rate: exchangeRate }) }), 'No fue posible calcular el costeo');
+}
+
+export async function closeCosteo(id, status) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}/close`, { method: 'POST', headers: authHeaders(), body: JSON.stringify({ estado: status }) }), 'No fue posible cerrar el costeo');
+}
+
+export async function fetchCurrentCosts(q = '') {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/costs?q=${encodeURIComponent(q)}`, { headers: authHeaders() }), 'No fue posible cargar los costos');
+}
+
+export async function fetchValuedLots(sku = '') {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/lots?sku=${encodeURIComponent(sku)}`, { headers: authHeaders() }), 'No fue posible cargar los lotes');
+}
+
+export async function fetchReceivableCosteo(id) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}/receivable`, { headers: authHeaders() }), 'No fue posible cargar las unidades pendientes');
+}
+
+export async function createCosteoReceipt(id, body) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}/receipts`, { method: 'POST', headers: authHeaders(), body: JSON.stringify(body) }), 'No fue posible confirmar la recepción');
+}
+
+export async function downloadCosteoXlsx(id) {
+  const response = await apiFetch(`${BASE}/costeo/operations/${id}/export.xlsx`, { headers: authOnlyHeaders() });
+  if (!response.ok) throw new Error('No fue posible exportar el costeo');
+  return response.blob();
+}
+
 
 export async function checkAuth() {
   const res = await fetch(`${BASE}/auth/me`, { headers: authHeaders() });
@@ -567,7 +636,7 @@ export async function updateOrdenMaquilaState(id, estado_procesamiento, observac
   const body = {};
   if (estado_procesamiento) body.estado_procesamiento = estado_procesamiento;
   if (observaciones !== undefined) body.observaciones = observaciones;
-  
+
   const res = await fetch(`${BASE}/maquila/ordenes/${id}/estado`, {
     method: 'PATCH', headers: authHeaders(), body: JSON.stringify(body),
   });
@@ -617,11 +686,11 @@ export async function downloadRrffExcel() {
     headers: { 'Authorization': "Bearer " + getToken() }
   });
   if (!res.ok) throw new Error('No se pudo generar el Excel RRFF. Intenta nuevamente.');
-  
+
   const blob = await res.blob();
   const disposition = res.headers.get('Content-Disposition');
   let filename = 'RRFF_completo.xlsx';
-  
+
   if (disposition && disposition.indexOf('filename=') !== -1) {
     const filenameRegex = /filename[^;=\n]*=((['\x22]).*?\2|[^;\n]*)/;
     const matches = filenameRegex.exec(disposition);

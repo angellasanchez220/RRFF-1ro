@@ -32,6 +32,7 @@ DEFAULT_PERMISOS = {
         "can_edit_obs":           True,
         "can_manage_oc":          True,
         "can_manage_users":       True,
+        "can_manage_costeo":      True,
     },
     "viewer": {
         "can_upload_maestro":     False,
@@ -40,6 +41,7 @@ DEFAULT_PERMISOS = {
         "can_edit_obs":           False,
         "can_manage_oc":          False,
         "can_manage_users":       False,
+        "can_manage_costeo":      False,
     },
 }
 

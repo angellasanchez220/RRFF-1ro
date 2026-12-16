@@ -401,6 +401,11 @@ def run_migrations():
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_analytics_vista_default ON analytics_vistas(username) WHERE es_predeterminada=TRUE",
     ]
 
+    # Costeo se mantiene en un archivo separado porque incorpora una familia
+    # completa de tablas. Todas sus migraciones son aditivas e idempotentes.
+    from api.services.costing_schema import costing_schema_migrations
+    stmts.extend(costing_schema_migrations())
+
 
 
     for stmt in stmts:
@@ -428,7 +433,7 @@ def _seed_admin_user():
     default_perms = (
         '{"can_upload_maestro":true,"can_upload_inventario":true,'
         '"can_upload_transito":true,"can_edit_obs":true,'
-        '"can_manage_oc":true,"can_manage_users":true}'
+        '"can_manage_oc":true,"can_manage_users":true,"can_manage_costeo":true}'
     )
 
     admin_candidates = [
