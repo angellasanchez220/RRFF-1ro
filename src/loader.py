@@ -312,6 +312,37 @@ def _upsert_analytics_rows(df: pd.DataFrame, tabla: str, engine, dry_run: bool =
         raise
 
 
+def load_analytics_processed(engine, processed_dir: Path = PROC_DIR) -> dict[str, int]:
+    """Carga únicamente los hechos analíticos generados por el transformador.
+
+    Cada fuente usa su clave natural y una transacción independiente. Un fallo
+    analítico se informa sin bloquear las tablas operacionales del pipeline;
+    tampoco elimina periodos que no estén presentes en el archivo recibido.
+    """
+    results: dict[str, int] = {}
+    for filename, table in ANALYTICS_TABLES.items():
+        source = processed_dir / filename
+        if not source.exists():
+            log.warning("Fuente analitica no disponible: %s", source)
+            results[table] = 0
+            continue
+        try:
+            df = pd.read_csv(source, sep=";", encoding="utf-8-sig")
+            summary = _upsert_analytics_rows(df, table, engine)
+            affected = int(summary.get("rows", 0))
+            results[table] = affected
+            log.info(
+                "Hecho analitico %s: %d claves aplicadas; %d filas totales",
+                table,
+                affected,
+                int(summary.get("table_rows_after", 0)),
+            )
+        except Exception as exc:
+            log.error("Carga analitica aislada fallida para %s: %s", table, exc)
+            results[table] = -1
+    return results
+
+
 def _verify_tables(engine, tablas: list[str]) -> None:
     """Imprime un resumen de las tablas cargadas: nombre, filas, columnas."""
     inspector = inspect(engine)
@@ -547,11 +578,10 @@ def run_loading(archivos_proc: dict[str, Path] | None = None) -> dict[str, int]:
         log.warning("transito_clean.csv no encontrado — fact_transito no se carga.")
         resultados[TABLA_FACT_TRANSITO] = 0
 
-    # La carga histórica queda fuera del loader operativo. El único camino de
-    # escritura es analytics_backfill.py, que exige una base aislada marcada.
-    log.info(
-        "Carga histórica analítica omitida. Usar analytics_backfill.py en una ejecución separada y autorizada."
-    )
+    # Fuentes mensuales producidas por el transformador de Matrix. Son UPSERT
+    # aditivos y se mantienen aislados de planificación, compras, PI y maquila.
+    log.info("--- Cargando fuentes analiticas mensuales (UPSERT aislado) ---")
+    resultados.update(load_analytics_processed(engine))
 
     # ── Verificación final ────────────────────────────────────────────────────
     _verify_tables(engine, [TABLA_DIM_PRODUCTOS, TABLA_FACT_VENTAS, TABLA_FACT_TRANSITO, *ANALYTICS_TABLES.values()])
