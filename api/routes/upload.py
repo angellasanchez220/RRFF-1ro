@@ -976,9 +976,28 @@ from fastapi import APIRouter, Body, Depends, File, Form, Header, HTTPException,
 # ─────────────────────────────────────────────────────────────────────────────
 
 import json
+import os
+import time
 from datetime import datetime
 
 TASK_STATUS_FILE = ROOT / "data" / "task_status.json"
+
+
+def _timeout_from_env(name: str, default: int) -> int:
+    """Lee timeouts positivos sin impedir el arranque por una variable inválida."""
+    try:
+        value = int(os.getenv(name, str(default)))
+        return value if value > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+PIPELINE_TIMEOUTS = {
+    "extractor": _timeout_from_env("MATRIX_EXTRACT_TIMEOUT", 1200),
+    "transformer": _timeout_from_env("MATRIX_TRANSFORM_TIMEOUT", 300),
+    "loader": _timeout_from_env("MATRIX_LOADER_TIMEOUT", 900),
+    "planner": _timeout_from_env("MATRIX_PLANNER_TIMEOUT", 600),
+}
 
 def set_task_status(task_name, status, msg=""):
     try:
@@ -995,33 +1014,55 @@ def set_task_status(task_name, status, msg=""):
     except Exception as e:
         print(f"Error guardando estado de tarea: {e}")
 
+
+def _run_pipeline_stage(task_name: str, stage: str, script: str, message: str):
+    """Ejecuta una etapa, valida su salida y conserva diagnóstico suficiente."""
+    timeout = PIPELINE_TIMEOUTS[stage]
+    set_task_status(task_name, "running", f"{message} (límite {timeout // 60} min)...")
+    started = time.monotonic()
+    try:
+        result = subprocess.run(
+            [sys.executable, script],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = int(time.monotonic() - started)
+        output = (exc.stderr or exc.stdout or "")
+        if isinstance(output, bytes):
+            output = output.decode(errors="replace")
+        detail = output[-2000:] if output else "La etapa no alcanzó a entregar salida final."
+        raise RuntimeError(
+            f"La etapa {stage} excedió {timeout} segundos (transcurrieron {elapsed}s). "
+            f"El proceso fue detenido para evitar una ejecución huérfana.\n\n"
+            f"[ÚLTIMA SALIDA]:\n{detail}"
+        ) from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "Sin salida de error.")[-2000:]
+        raise RuntimeError(
+            f"La etapa {stage} terminó con código {result.returncode}.\n\n"
+            f"[DETALLES DEL ERROR]:\n{detail}"
+        )
+    elapsed = int(time.monotonic() - started)
+    return {"stage": stage, "elapsed_seconds": elapsed, "stdout": (result.stdout or "")[-2000:]}
+
 def _run_extract_task():
     """Tarea larga en segundo plano para evitar timeout de 100s de Render."""
     set_task_status("extract", "running", "Extrayendo datos de Matrix...")
     try:
-        set_task_status("extract", "running", "Extrayendo datos de Matrix...")
-        res = subprocess.run([sys.executable, "src/extractor.py"], cwd=str(ROOT), capture_output=True, text=True, timeout=900)
-        if res.returncode != 0: raise subprocess.CalledProcessError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
+        timings = [
+            _run_pipeline_stage("extract", "extractor", "src/extractor.py", "Extrayendo datos de Matrix"),
+            _run_pipeline_stage("extract", "transformer", "src/transformer.py", "Transformando datos"),
+            _run_pipeline_stage("extract", "loader", "src/loader.py", "Cargando en BD"),
+            _run_pipeline_stage("extract", "planner", "src/planner.py", "Calculando S&OP"),
+        ]
         
-        set_task_status("extract", "running", "Transformando datos...")
-        res = subprocess.run([sys.executable, "src/transformer.py"], cwd=str(ROOT), capture_output=True, text=True, timeout=120)
-        if res.returncode != 0: raise subprocess.CalledProcessError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
-        
-        set_task_status("extract", "running", "Cargando en BD...")
-        res = subprocess.run([sys.executable, "src/loader.py"], cwd=str(ROOT), capture_output=True, text=True, timeout=120)
-        if res.returncode != 0: raise subprocess.CalledProcessError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
-        
-        set_task_status("extract", "running", "Calculando S&OP...")
-        res = subprocess.run([sys.executable, "src/planner.py"], cwd=str(ROOT), capture_output=True, text=True, timeout=120)
-        if res.returncode != 0: raise subprocess.CalledProcessError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
-        
-        set_task_status("extract", "done", "Sincronización de Matrix completada con éxito.")
-    except subprocess.CalledProcessError as e:
-        msg = f"Error crítico en pipeline (fail-fast) - Etapa fallida: {e.cmd}\n\n[DETALLES DEL ERROR]:\n{e.stderr[-1000:] if e.stderr else 'Sin salida de error.'}"
-        print(msg)
-        set_task_status("extract", "error", msg)
+        total = sum(item["elapsed_seconds"] for item in timings)
+        set_task_status("extract", "done", f"Sincronización de Matrix completada con éxito en {total}s.")
     except Exception as e:
-        msg = f"Error en tarea de extracción: {e}"
+        msg = f"Error crítico en pipeline (fail-fast): {e}"
         print(msg)
         set_task_status("extract", "error", msg)
 
@@ -1047,12 +1088,13 @@ async def run_extract(background_tasks: BackgroundTasks, authorization: str = He
 def _run_reprocess_task():
     set_task_status("reprocess", "running", "Transformando datos...")
     try:
-        subprocess.run([sys.executable, "src/transformer.py"], cwd=str(ROOT), timeout=120)
-        set_task_status("reprocess", "running", "Cargando en BD...")
-        subprocess.run([sys.executable, "src/loader.py"], cwd=str(ROOT), timeout=120)
-        set_task_status("reprocess", "running", "Calculando S&OP...")
-        subprocess.run([sys.executable, "src/planner.py"], cwd=str(ROOT), timeout=120)
-        set_task_status("reprocess", "done", "Reprocesamiento completado con éxito.")
+        timings = [
+            _run_pipeline_stage("reprocess", "transformer", "src/transformer.py", "Transformando datos"),
+            _run_pipeline_stage("reprocess", "loader", "src/loader.py", "Cargando en BD"),
+            _run_pipeline_stage("reprocess", "planner", "src/planner.py", "Calculando S&OP"),
+        ]
+        total = sum(item["elapsed_seconds"] for item in timings)
+        set_task_status("reprocess", "done", f"Reprocesamiento completado con éxito en {total}s.")
     except Exception as e:
         msg = f"Error en tarea de reprocesamiento: {e}"
         print(msg)
