@@ -45,6 +45,11 @@ def main():
         ("maquila", "/analytics/maquila", None),
         ("forecast_versions", "/analytics/forecast-versions", None),
         ("views", "/analytics/views", None),
+        ("rolling_forecast", "/sop/", None),
+        ("next_pi", "/sop/siguiente-pi", None),
+        ("purchase_orders", "/ordenes-compra/", None),
+        ("maquila_recipes", "/maquila/recetas", None),
+        ("matrix_sync_status", "/upload/task-status", None),
     ]
     report = []
     failed = False
