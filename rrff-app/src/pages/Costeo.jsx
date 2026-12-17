@@ -15,6 +15,13 @@ const STEPS = ['Documentos', 'Cruce', 'Pagos', 'Gastos', 'Resultados'];
 function Status({ value }) { return <span className={`cost-status ${String(value).toLowerCase()}`}>{value}</span>; }
 function Empty({ children }) { return <div className="cost-empty"><span>◌</span><p>{children}</p></div>; }
 function Metric({ label, value, hint }) { return <article className="cost-metric"><span>{label}</span><strong>{value ?? '—'}</strong>{hint && <small>{hint}</small>}</article>; }
+function parseLocaleNumber(value) {
+  if (typeof value === 'number') return value;
+  let text = String(value ?? '').trim().replace(/\s/g, '');
+  if (text.includes(',') && text.includes('.')) text = text.lastIndexOf(',') > text.lastIndexOf('.') ? text.replace(/\./g, '').replace(',', '.') : text.replace(/,/g, '');
+  else text = text.replace(',', '.');
+  return Number(text);
+}
 
 export default function Costeo() {
   const [tab, setTab] = useState('Resumen');
@@ -92,8 +99,8 @@ function normalizeStoredLine(row) {
     _saved: { quantity: row.cantidad, boxes: row.cajas, volume_total: row.volumen_total,
       unit_price: row.precio_unitario, total_value: row.valor_total } };
 }
-function invalidCommercialLines(lines) { return lines.flatMap(line => { const fields = []; if (!(Number(line.quantity) > 0)) fields.push('cantidad'); if (!(Number(line.volume_total) > 0)) fields.push('volumen total'); return fields.length ? [{ ...line, fields }] : []; }); }
-function invalidInvoiceRows(lines) { return lines.flatMap(line => { const fields = []; if (!(Number(line.quantity) > 0)) fields.push('cantidad'); if (!(Number(line.total_value) > 0) && !(Number(line.unit_price) > 0)) fields.push('precio unitario o valor total'); return fields.length ? [{ ...line, fields }] : []; }); }
+function invalidCommercialLines(lines) { return lines.flatMap(line => { const fields = []; if (!(parseLocaleNumber(line.quantity) > 0)) fields.push('cantidad'); if (!(parseLocaleNumber(line.volume_total) > 0)) fields.push('volumen total'); return fields.length ? [{ ...line, fields }] : []; }); }
+function invalidInvoiceRows(lines) { return lines.flatMap(line => { const fields = []; if (!(parseLocaleNumber(line.quantity) > 0)) fields.push('cantidad'); if (!(parseLocaleNumber(line.total_value) > 0) && !(parseLocaleNumber(line.unit_price) > 0)) fields.push('precio unitario o valor total'); return fields.length ? [{ ...line, fields }] : []; }); }
 function scopeValues(scope = {}) { if (scope.type === 'container') return scope.containers || []; if (scope.type === 'sku') return scope.skus || []; if (scope.type === 'pl') return scope.document_ids || []; return []; }
 function expenseAmountClp(row, effectiveRate) { const amount = row.mode === 'percentage' ? Number(row.base_porcentaje || 0) * Number(row.porcentaje || 0) / 100 : Number(row.monto || 0); return amount * (row.moneda === 'CLP' ? 1 : Number(row.tipo_cambio || effectiveRate || 0)); }
 
@@ -106,7 +113,7 @@ function NewCosting({ onDone, resumeId = '' }) {
   const [expenses, setExpenses] = useState([{ nombre: 'Flete internacional', categoria: 'Logística', mode: 'fixed', monto: '', porcentaje: '', base_porcentaje: '', base_descripcion: '', moneda: 'USD', tipo_cambio: '', incorporable: true, scope_type: 'operation', scope_values: [], alcance: {}, respaldo: null }]);
   const [calculation, setCalculation] = useState(null);
   const effectiveRate = useMemo(() => { const usd = payments.reduce((sum, row) => sum + Number(row.monto_usd || 0), 0); const clp = payments.reduce((sum, row) => sum + (Number(row.monto_clp || 0) || Number(row.monto_usd || 0) * Number(row.tipo_cambio || 0)), 0); return usd ? clp / usd : 0; }, [payments]);
-  const invoiceTotalUsd = useMemo(() => invoiceLines.reduce((sum, row) => sum + Number(row.total_value ?? row.valor_total ?? 0), 0), [invoiceLines]);
+  const invoiceTotalUsd = useMemo(() => invoiceLines.reduce((sum, row) => sum + parseLocaleNumber(row.total_value ?? row.valor_total ?? 0), 0), [invoiceLines]);
   const merchandiseClp = invoiceTotalUsd * effectiveRate;
   const extraCostsClp = expenses.filter(row => row.incorporable).reduce((sum, row) => sum + expenseAmountClp(row, effectiveRate), 0);
   const invalidLines = useMemo(() => invalidCommercialLines(reviewLines), [reviewLines]);
@@ -120,7 +127,7 @@ function NewCosting({ onDone, resumeId = '' }) {
   }, [resumeId]);
 
   async function inspect() { if (!pl || !invoice) return setError('Selecciona Packing List e Invoice.'); setBusy(true); setError(''); try { const data = await previewCosteoDocuments(pl, invoice); setPreview(data); const plBlock = selectPreview(data.packing_list, data.suggested.pl_block_id); const invoiceBlock = selectPreview(data.invoice, data.suggested.invoice_block_id); setReviewLines(plBlock.lines.map(line => ({ ...line, _original: { quantity: line.quantity, boxes: line.boxes, volume_total: line.volume_total }, _saved: { quantity: line.quantity, boxes: line.boxes, volume_total: line.volume_total } }))); setInvoiceLines(invoiceBlock.lines.map(line => ({ ...line, _original: { quantity: line.quantity, unit_price: line.unit_price, total_value: line.total_value }, _saved: { quantity: line.quantity, unit_price: line.unit_price, total_value: line.total_value } }))); setStep(1); } catch (e) { setError(e.message); } finally { setBusy(false); } }
-  async function applyCorrections(id, storedLines, sourceLines, fields) { const byRow = new Map(storedLines.map(line => [Number(line.fila_origen), line])); for (const line of sourceLines) { const stored = line.id ? { id: line.id } : byRow.get(Number(line.source_row)); if (!stored) continue; for (const [uiField, apiField] of fields) { if (String(line[uiField] ?? '') !== String(line._saved?.[uiField] ?? '')) await correctCosteoLine(id, stored.id, apiField, line[uiField] === '' ? null : Number(line[uiField])); } } }
+  async function applyCorrections(id, storedLines, sourceLines, fields) { const byRow = new Map(storedLines.map(line => [Number(line.fila_origen), line])); for (const line of sourceLines) { const stored = line.id ? { id: line.id } : byRow.get(Number(line.source_row)); if (!stored) continue; for (const [uiField, apiField] of fields) { if (String(line[uiField] ?? '') !== String(line._saved?.[uiField] ?? '')) await correctCosteoLine(id, stored.id, apiField, line[uiField] === '' ? null : String(line[uiField])); } } }
   async function saveDocuments() { if (invalidLines.length || invalidInvoice.length) return setError('Corrige todos los datos inválidos antes de continuar.'); setBusy(true); setError(''); try { let id = operationId; const plFields = [['quantity','cantidad'],['boxes','cajas'],['volume_total','volumen_total']]; const invoiceFields = [['quantity','cantidad'],['unit_price','precio_unitario'],['total_value','valor_total']]; if (!id) { const created = await createCosteoOperation({ proveedor: supplier, referencia: reference || invoice.name, moneda_compra: 'USD' }); id = created.id; setOperationId(id); const plUpload = await uploadCosteoDocument(id, 'PL', pl, preview.suggested.pl_block_id); const invUpload = await uploadCosteoDocument(id, 'INVOICE', invoice, preview.suggested.invoice_block_id); setDocuments([{ id: plUpload.id, tipo: 'PL', nombre_original: pl.name }, { id: invUpload.id, tipo: 'INVOICE', nombre_original: invoice.name }]); await applyCorrections(id, plUpload.imported_lines || [], reviewLines, plFields); await applyCorrections(id, invUpload.imported_lines || [], invoiceLines, invoiceFields); } else { await applyCorrections(id, reviewLines, reviewLines, plFields); await applyCorrections(id, invoiceLines, invoiceLines, invoiceFields); } const stored = await fetchCosteoLines(id); setReviewLines(stored.filter(row => row.tipo_fuente === 'PL').map(normalizeStoredLine)); setInvoiceLines(stored.filter(row => row.tipo_fuente === 'INVOICE').map(normalizeStoredLine)); setStep(2);
   } catch (e) { setError(e.message); } finally { setBusy(false); } }
   async function savePayments() { setBusy(true); try { await saveCosteoPayments(operationId, payments.map(row => ({ ...row, monto_usd: Number(row.monto_usd || 0), tipo_cambio: Number(row.tipo_cambio || 0) || null, monto_clp: Number(row.monto_clp || 0) || null, porcentaje: null }))); setStep(3); } catch (e) { setError(e.message); } finally { setBusy(false); } }

@@ -24,6 +24,9 @@ from api.services.costing_engine import (
     calculate_costs,
     inspect_workbook,
     line_validation_issues,
+    normalize_costing_line,
+    normalize_line_correction,
+    prepare_calculation_lines,
     reconcile_documents,
     select_block,
     weighted_exchange_rate,
@@ -286,9 +289,9 @@ def _refresh_discrepancies(operation_id: str):
                 descripcion_es=COALESCE(NULLIF(l.descripcion_es,''),p.nombre_producto)
             FROM dim_productos p WHERE l.operacion_id=:op AND (p.sku=l.sku OR p.codigo_femaco=l.sku)
         """), {"op": operation_id})
-        rows = conn.execute(text("SELECT tipo_fuente,sku,codigo_femaco,cantidad,valor_total,volumen_total FROM costeo_lineas WHERE operacion_id=:op AND activa"), {"op": operation_id}).fetchall()
-        pl = [_rowdict(row) for row in rows if row.tipo_fuente == "PL"]
-        inv = [_rowdict(row) for row in rows if row.tipo_fuente == "INVOICE"]
+        rows = conn.execute(text("SELECT tipo_fuente,sku,codigo_femaco,cantidad,valor_total,volumen_total,datos_originales,datos_corregidos FROM costeo_lineas WHERE operacion_id=:op AND activa"), {"op": operation_id}).fetchall()
+        pl = [normalize_costing_line(_rowdict(row)) for row in rows if row.tipo_fuente == "PL"]
+        inv = [normalize_costing_line(_rowdict(row)) for row in rows if row.tipo_fuente == "INVOICE"]
         discrepancies = reconcile_documents(pl, inv) if pl and inv else []
         master_checked = set()
         for item in pl:
@@ -355,6 +358,10 @@ def correct_line(operation_id: str, line_id: str, body: CorrectionInput, payload
         raise HTTPException(400, "El campo no admite corrección manual")
     if not body.motivo.strip():
         raise HTTPException(400, "La corrección requiere un motivo")
+    try:
+        corrected_value = normalize_line_correction(body.campo, body.valor)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     user = payload.get("sub", "")
     with engine.begin() as conn:
         operation = conn.execute(text("SELECT estado FROM costeo_operaciones WHERE id=:op FOR UPDATE"), {"op": operation_id}).fetchone()
@@ -367,12 +374,12 @@ def correct_line(operation_id: str, line_id: str, body: CorrectionInput, payload
             UPDATE costeo_lineas SET {body.campo}=:value,
                 datos_corregidos=datos_corregidos || CAST(:change AS JSONB)
             WHERE id=:line AND operacion_id=:op
-        """), {"value": body.valor, "change": _json({body.campo: body.valor}), "line": line_id, "op": operation_id})
+        """), {"value": corrected_value, "change": _json({body.campo: corrected_value}), "line": line_id, "op": operation_id})
         conn.execute(text("""
             INSERT INTO costeo_correcciones(id,operacion_id,linea_id,campo,valor_original,valor_corregido,motivo,usuario)
             VALUES (:id,:op,:line,:field,CAST(:original AS JSONB),CAST(:corrected AS JSONB),:reason,:user)
-        """), {"id": _id("correction"), "op": operation_id, "line": line_id, "field": body.campo, "original": _json(line.value), "corrected": _json(body.valor), "reason": body.motivo, "user": user})
-        _audit(conn, "LINEA", line_id, "CORREGIR", user, {"campo": body.campo, "original": line.value, "corregido": body.valor, "motivo": body.motivo})
+        """), {"id": _id("correction"), "op": operation_id, "line": line_id, "field": body.campo, "original": _json(line.value), "corrected": _json(corrected_value), "reason": body.motivo, "user": user})
+        _audit(conn, "LINEA", line_id, "CORREGIR", user, {"campo": body.campo, "original": line.value, "corregido": corrected_value, "motivo": body.motivo})
     _refresh_discrepancies(operation_id)
     return {"ok": True}
 
@@ -477,29 +484,23 @@ def save_expenses(operation_id: str, expenses: list[ExpenseInput], payload: dict
 
 
 def _calculation_data(operation_id: str, explicit_rate: Decimal | None = None) -> dict:
+    # Repara de forma idempotente conciliaciones de borradores creados antes
+    # de que las columnas persistidas se normalizaran igual que el importador.
+    _refresh_discrepancies(operation_id)
     with engine.connect() as conn:
         rows = conn.execute(text("""
-            WITH pl_totals AS (
-                SELECT operacion_id,sku,SUM(cantidad) AS cantidad
-                FROM costeo_lineas WHERE tipo_fuente='PL' AND activa GROUP BY operacion_id,sku
-            )
-            SELECT p.id,p.sku,p.descripcion_es AS description,p.cantidad AS quantity,p.cajas AS boxes,
-                   p.volumen_caja AS volume_per_box,p.volumen_total,p.contenedor AS container,
-                   p.documento_id,p.fila_origen AS source_row,d.nombre_original AS document,
-                   CASE WHEN pt.cantidad>0 THEN COALESCE(i.valor_total,0)*p.cantidad/pt.cantidad ELSE 0 END AS total_value
-            FROM costeo_lineas p
-            LEFT JOIN costeo_documentos d ON d.id=p.documento_id
-            LEFT JOIN (
-                SELECT operacion_id,sku,SUM(valor_total) AS valor_total,
-                       CASE WHEN SUM(cantidad)>0 THEN SUM(valor_total)/SUM(cantidad) ELSE 0 END AS precio_unitario
-                FROM costeo_lineas WHERE tipo_fuente='INVOICE' AND activa GROUP BY operacion_id,sku
-            ) i ON i.operacion_id=p.operacion_id AND i.sku=p.sku
-            JOIN pl_totals pt ON pt.operacion_id=p.operacion_id AND pt.sku=p.sku
-            WHERE p.operacion_id=:op AND p.tipo_fuente='PL' AND p.activa ORDER BY p.fila_origen,p.id
+            SELECT l.*,d.nombre_original AS documento_origen
+            FROM costeo_lineas l LEFT JOIN costeo_documentos d ON d.id=l.documento_id
+            WHERE l.operacion_id=:op AND l.tipo_fuente IN ('PL','INVOICE') AND l.activa
+            ORDER BY l.tipo_fuente,l.fila_origen,l.id
         """), {"op": operation_id}).fetchall()
         payments = [_rowdict(row) for row in conn.execute(text("SELECT monto_usd AS amount_usd,monto_clp AS amount_clp,tipo_cambio AS exchange_rate FROM costeo_pagos WHERE operacion_id=:op"), {"op": operation_id}).fetchall()]
         expenses = [_rowdict(row) for row in conn.execute(text("SELECT id,nombre AS name,monto AS amount,porcentaje AS percentage,base_porcentaje AS percentage_base,moneda AS currency,tipo_cambio AS exchange_rate,alcance AS scope,incorporable AS capitalizable FROM costeo_gastos WHERE operacion_id=:op"), {"op": operation_id}).fetchall()]
-    calculation_lines = [_rowdict(row) for row in rows]
+    persisted = [_rowdict(row) for row in rows]
+    calculation_lines = prepare_calculation_lines(
+        [row for row in persisted if row["tipo_fuente"] == "PL"],
+        [row for row in persisted if row["tipo_fuente"] == "INVOICE"],
+    )
     invalid = line_validation_issues(calculation_lines, "PL")
     if invalid:
         issue = invalid[0]

@@ -84,6 +84,84 @@ def optional_decimal(value: Any, field: str | None = None) -> Decimal | None:
         return None
 
 
+LINE_VALUE_ALIASES = {
+    "sku": ("sku",),
+    "description": ("description", "descripcion_es", "description_es", "descripcion_en", "description_en"),
+    "quantity": ("quantity", "cantidad"),
+    "boxes": ("boxes", "cajas"),
+    "gross_weight": ("gross_weight", "peso_bruto"),
+    "net_weight": ("net_weight", "peso_neto"),
+    "volume_per_box": ("volume_per_box", "volumen_caja"),
+    "volume_total": ("volume_total", "volumen_total"),
+    "unit_price": ("unit_price", "precio_unitario"),
+    "total_value": ("total_value", "valor_total"),
+    "container": ("container", "contenedor"),
+    "source_row": ("source_row", "fila_origen"),
+    "sheet": ("sheet", "hoja"),
+    "document": ("document", "documento_origen"),
+    "document_id": ("document_id", "documento_id"),
+}
+LINE_NUMERIC_FIELDS = {
+    "quantity", "boxes", "gross_weight", "net_weight", "volume_per_box",
+    "volume_total", "unit_price", "total_value",
+}
+CORRECTION_NUMERIC_FIELDS = {
+    "cantidad": "quantity", "cajas": "boxes", "peso_bruto": "gross_weight",
+    "peso_neto": "net_weight", "volumen_caja": "volume_per_box",
+    "volumen_total": "volume_total", "precio_unitario": "unit_price",
+    "valor_total": "total_value",
+}
+
+
+def normalize_costing_line(source: dict) -> dict:
+    """Normaliza una línea importada o persistida sin perder sus datos de auditoría.
+
+    Los archivos usan nombres en inglés, mientras PostgreSQL conserva nombres en
+    español. Esta función es la única frontera entre ambos formatos y también
+    acepta borradores anteriores que solo tengan datos originales/corregidos.
+    """
+    line = dict(source)
+    corrected = line.get("datos_corregidos") if isinstance(line.get("datos_corregidos"), dict) else {}
+    original = line.get("datos_originales") if isinstance(line.get("datos_originales"), dict) else {}
+    for canonical, aliases in LINE_VALUE_ALIASES.items():
+        found = False
+        value = None
+        # Una corrección auditable es autoritativa incluso si explícitamente
+        # dejó el campo vacío. Sin corrección, un NULL legado no debe tapar un
+        # valor documental válido que ya existe en datos_originales.
+        for alias in aliases:
+            if alias in corrected:
+                value = corrected[alias]
+                found = True
+                break
+        if not found:
+            for container in (line, original):
+                for alias in aliases:
+                    if alias in container and container[alias] not in (None, ""):
+                        value = container[alias]
+                        found = True
+                        break
+                if found:
+                    break
+        if canonical in LINE_NUMERIC_FIELDS:
+            value = optional_decimal(value, canonical)
+        line[canonical] = value
+    return line
+
+
+def normalize_line_correction(field: str, value: Any) -> Any:
+    """Convierte correcciones numéricas de UI (coma o punto) a Decimal."""
+    canonical = CORRECTION_NUMERIC_FIELDS.get(field)
+    if not canonical:
+        return value.strip() if isinstance(value, str) else value
+    if value is None or value == "":
+        return None
+    parsed = optional_decimal(value, canonical)
+    if parsed is None:
+        raise ValueError(f"El valor de {field.replace('_', ' ')} no es un número válido")
+    return parsed
+
+
 def normalize_header(value: Any) -> str:
     text = unicodedata.normalize("NFKD", str(value or ""))
     text = "".join(ch for ch in text if not unicodedata.combining(ch)).lower()
@@ -190,7 +268,8 @@ def _safe_formula_value(formula_sheet, value_sheet, row: int, col: int, seen=Non
 
 def line_validation_issues(lines: list[dict], document_type: str, filename: str = "") -> list[dict]:
     issues = []
-    for line in lines:
+    for source in lines:
+        line = normalize_costing_line(source)
         missing = []
         if not str(line.get("sku") or "").strip():
             missing.append("SKU")
@@ -365,7 +444,8 @@ def reconcile_documents(pl_lines: list[dict], invoice_lines: list[dict]) -> list
     """Compara agregados por SKU sin joins many-to-many."""
     def aggregate(lines):
         result = defaultdict(lambda: {"quantity": ZERO, "total_value": ZERO, "volume_total": ZERO, "line_count": 0})
-        for line in lines:
+        for source in lines:
+            line = normalize_costing_line(source)
             sku = str(line.get("sku") or "").strip()
             if not sku:
                 continue
@@ -388,6 +468,34 @@ def reconcile_documents(pl_lines: list[dict], invoice_lines: list[dict]) -> list
             continue
         discrepancies.append({"sku": sku, "type": kind, "pl": dict(pl.get(sku, {})), "invoice": dict(inv.get(sku, {})), "blocking": True})
     return discrepancies
+
+
+def prepare_calculation_lines(pl_lines: list[dict], invoice_lines: list[dict]) -> list[dict]:
+    """Combina PL e Invoice por SKU usando exactamente los valores efectivos.
+
+    Evita que SQL, la pantalla y el motor implementen normalizaciones distintas.
+    El valor del Invoice se reparte proporcionalmente entre líneas repetidas del
+    mismo SKU sin generar un join many-to-many.
+    """
+    packing = [normalize_costing_line(line) for line in pl_lines]
+    invoices = [normalize_costing_line(line) for line in invoice_lines]
+    pl_quantity = defaultdict(Decimal)
+    invoice_value = defaultdict(Decimal)
+    for line in packing:
+        pl_quantity[str(line.get("sku") or "")] += line.get("quantity") or ZERO
+    for line in invoices:
+        sku = str(line.get("sku") or "")
+        total = line.get("total_value") or ZERO
+        if total <= 0:
+            total = (line.get("unit_price") or ZERO) * (line.get("quantity") or ZERO)
+        invoice_value[sku] += total
+    prepared = []
+    for line in packing:
+        sku = str(line.get("sku") or "")
+        quantity = line.get("quantity") or ZERO
+        total_value = invoice_value[sku] * quantity / pl_quantity[sku] if pl_quantity[sku] > 0 else ZERO
+        prepared.append({**line, "total_value": total_value})
+    return prepared
 
 
 def _allocate_money(total: Decimal, weights: list[tuple[str, Decimal]]) -> dict[str, Decimal]:
@@ -415,7 +523,7 @@ def calculate_costs(lines: list[dict], expenses: list[dict], exchange_rate: Any)
         raise ValueError("El tipo de cambio efectivo debe ser mayor que cero")
     normalized = []
     for index, source in enumerate(lines):
-        line = dict(source)
+        line = normalize_costing_line(source)
         line_id = str(line.get("id") or f"line-{index + 1}")
         qty = decimal(line.get("quantity"))
         volume = decimal(line.get("volume_total"))

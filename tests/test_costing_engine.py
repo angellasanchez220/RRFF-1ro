@@ -11,7 +11,10 @@ from api.services.costing_engine import (
     consume_fifo,
     inspect_workbook,
     line_validation_issues,
+    normalize_costing_line,
+    normalize_line_correction,
     optional_decimal,
+    prepare_calculation_lines,
     reconcile_documents,
     select_block,
     weighted_exchange_rate,
@@ -199,6 +202,49 @@ def test_decimal_formats_preserve_missing_and_chilean_decimals():
     assert optional_decimal(None, "volume_total") is None
     assert optional_decimal("1,234", "volume_total") == Decimal("1.234")
     assert optional_decimal("1,234", "quantity") == Decimal("1234")
+
+
+def test_t1001_legacy_draft_uses_same_effective_values_for_validation_reconciliation_and_calculation():
+    # Forma exacta recuperada desde costeo_lineas por un borrador creado antes
+    # de la normalización: columnas persistidas en español y decimales chilenos.
+    legacy_pl = {
+        "id": "line_t1001", "sku": "T1001", "descripcion_es": "Producto T1001",
+        "cantidad": "1100", "cajas": "50", "volumen_total": "1,212675",
+        "contenedor": "19CL09053B", "fila_origen": 9,
+        "documento_origen": "19CL09053B PL.xlsx",
+        "datos_originales": {"quantity": 1100, "boxes": 50, "volume_total": "1,212675"},
+        "datos_corregidos": {"volumen_total": "1,212675"},
+    }
+    legacy_invoice = {
+        "sku": "T1001", "cantidad": "1100", "precio_unitario": "1,48",
+        "valor_total": "1628", "fila_origen": 9,
+        "documento_origen": "19CL09053B Invoice.xlsx",
+    }
+
+    effective = normalize_costing_line(legacy_pl)
+    assert effective["quantity"] == Decimal("1100")
+    assert effective["boxes"] == Decimal("50")
+    assert effective["volume_total"] == Decimal("1.212675")
+    stale_legacy_pl = {**legacy_pl, "volumen_total": None}
+    assert normalize_costing_line(stale_legacy_pl)["volume_total"] == Decimal("1.212675")
+    original_only_pl = {**legacy_pl, "volumen_total": None, "datos_corregidos": {}}
+    assert normalize_costing_line(original_only_pl)["volume_total"] == Decimal("1.212675")
+    assert line_validation_issues([legacy_pl], "PL") == []
+    assert reconcile_documents([legacy_pl], [legacy_invoice]) == []
+
+    prepared = prepare_calculation_lines([legacy_pl], [legacy_invoice])
+    assert prepared[0]["total_value"] == Decimal("1628")
+    result = calculate_costs(prepared, [], "935,5")
+    assert result["lines"][0]["volume_total"] == Decimal("1.212675")
+    assert result["results"][0]["quantity"] == Decimal("1100")
+    assert result["base_total_clp"] == Decimal("1522994.00000000")
+
+
+def test_line_corrections_accept_comma_or_point_without_serializing_zero_or_null():
+    assert normalize_line_correction("volumen_total", "1,212675") == Decimal("1.212675")
+    assert normalize_line_correction("precio_unitario", "1.48") == Decimal("1.48")
+    with pytest.raises(ValueError):
+        normalize_line_correction("volumen_total", "dato inválido")
 
 
 @pytest.mark.skipif(not os.getenv("COSTEO_REAL_PL") or not os.getenv("COSTEO_REAL_INVOICE"), reason="Archivos comerciales reales no disponibles en CI")
