@@ -118,6 +118,17 @@ export async function fetchCosteoOperation(id) {
   return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}`, { headers: authHeaders() }), 'No fue posible cargar el costeo');
 }
 
+export async function fetchCosteoLines(id, source = '') {
+  const query = source ? `?source=${encodeURIComponent(source)}` : '';
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}/lines${query}`, { headers: authHeaders() }), 'No fue posible cargar las líneas del costeo');
+}
+
+export async function correctCosteoLine(operationId, lineId, field, value, reason = 'Corrección durante revisión del cruce') {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${operationId}/lines/${lineId}`, {
+    method: 'PATCH', headers: authHeaders(), body: JSON.stringify({ campo: field, valor: value, motivo: reason }),
+  }), 'No fue posible corregir la línea importada');
+}
+
 export async function previewCosteoDocuments(pl, invoice) {
   const form = new FormData(); form.append('packing_list', pl); form.append('invoice', invoice);
   return handleResponseJson(await apiFetch(`${BASE}/costeo/preview`, { method: 'POST', headers: authOnlyHeaders(), body: form }), 'No fue posible interpretar los documentos');

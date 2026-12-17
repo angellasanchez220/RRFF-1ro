@@ -7,6 +7,7 @@ las mismas reglas.
 from __future__ import annotations
 
 import io
+import ast
 import re
 import unicodedata
 from collections import defaultdict
@@ -15,6 +16,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Iterable
 
 from openpyxl import load_workbook
+from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
 
 
 ZERO = Decimal("0")
@@ -46,6 +48,40 @@ def decimal(value: Any, default: Decimal = ZERO) -> Decimal:
         return Decimal(text)
     except Exception:
         return default
+
+
+def optional_decimal(value: Any, field: str | None = None) -> Decimal | None:
+    """Convierte un dato documental sin convertir vacíos o errores en cero."""
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, (int, float)):
+        return Decimal(str(value))
+    raw = str(value).strip().replace("\u00a0", "").replace(" ", "")
+    if not raw:
+        return None
+    text = raw
+    if "," in text and "." in text:
+        if text.rfind(",") > text.rfind("."):
+            text = text.replace(".", "").replace(",", ".")
+        else:
+            text = text.replace(",", "")
+    elif "," in text:
+        # Cantidades enteras suelen usar coma como separador de miles. Para
+        # pesos, volumen y precios se prioriza la coma decimal del documento.
+        parts = text.split(",")
+        integer_field = field in {"quantity", "boxes"}
+        text = "".join(parts) if integer_field and len(parts) > 1 and all(len(x) == 3 for x in parts[1:]) else text.replace(",", ".")
+    elif text.count(".") > 1:
+        text = text.replace(".", "")
+    text = re.sub(r"[^0-9.\-]", "", text)
+    if not text or text in {"-", ".", "-."}:
+        return None
+    try:
+        return Decimal(text)
+    except Exception:
+        return None
 
 
 def normalize_header(value: Any) -> str:
@@ -92,6 +128,99 @@ def _merged_value(sheet, row: int, col: int):
     return None
 
 
+def _merged_anchor(sheet, row: int, col: int) -> tuple[int, int]:
+    for area in sheet.merged_cells.ranges:
+        if area.min_row <= row <= area.max_row and area.min_col <= col <= area.max_col:
+            return area.min_row, area.min_col
+    return row, col
+
+
+def _safe_formula_value(formula_sheet, value_sheet, row: int, col: int, seen=None):
+    """Lee el valor guardado y evalúa aritmética simple si Excel no dejó caché."""
+    row, col = _merged_anchor(formula_sheet, row, col)
+    cached = value_sheet.cell(row, col).value
+    formula = formula_sheet.cell(row, col).value
+    if cached is not None:
+        return cached, "cached_formula" if isinstance(formula, str) and formula.startswith("=") else "document"
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return formula, "document" if formula is not None else "missing"
+    seen = set(seen or ())
+    coordinate = formula_sheet.cell(row, col).coordinate
+    if coordinate in seen:
+        return None, "formula_unresolved"
+    seen.add(coordinate)
+    expression = formula[1:].strip()
+
+    def sum_range(match):
+        start, end = match.group(1).replace("$", ""), match.group(2).replace("$", "")
+        start_col, start_row = coordinate_from_string(start)
+        end_col, end_row = coordinate_from_string(end)
+        values = []
+        for source_row in range(start_row, end_row + 1):
+            for source_col in range(column_index_from_string(start_col), column_index_from_string(end_col) + 1):
+                value, _ = _safe_formula_value(formula_sheet, value_sheet, source_row, source_col, seen)
+                parsed = optional_decimal(value)
+                if parsed is None:
+                    return "INVALID"
+                values.append(parsed)
+        return str(sum(values, ZERO))
+
+    expression = re.sub(r"(?i)SUM\(\$?([A-Z]+\$?\d+):\$?([A-Z]+\$?\d+)\)", sum_range, expression)
+
+    def cell_reference(match):
+        ref = match.group(0).replace("$", "")
+        letters, source_row = coordinate_from_string(ref)
+        value, _ = _safe_formula_value(formula_sheet, value_sheet, source_row, column_index_from_string(letters), seen)
+        parsed = optional_decimal(value)
+        return str(parsed) if parsed is not None else "INVALID"
+
+    expression = re.sub(r"(?<![A-Z0-9_])\$?[A-Z]{1,3}\$?\d+", cell_reference, expression, flags=re.I)
+    if "INVALID" in expression or not re.fullmatch(r"[0-9eE+\-*/(). ]+", expression):
+        return None, "formula_unresolved"
+    try:
+        tree = ast.parse(expression, mode="eval")
+        allowed = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Add, ast.Sub, ast.Mult, ast.Div,
+                   ast.Pow, ast.USub, ast.UAdd, ast.Constant, ast.Load)
+        if any(not isinstance(node, allowed) for node in ast.walk(tree)):
+            return None, "formula_unresolved"
+        return eval(compile(tree, "<excel-formula>", "eval"), {"__builtins__": {}}, {}), "calculated_formula"
+    except Exception:
+        return None, "formula_unresolved"
+
+
+def line_validation_issues(lines: list[dict], document_type: str, filename: str = "") -> list[dict]:
+    issues = []
+    for line in lines:
+        missing = []
+        if not str(line.get("sku") or "").strip():
+            missing.append("SKU")
+        quantity = optional_decimal(line.get("quantity"), "quantity")
+        if quantity is None or quantity <= 0:
+            missing.append("cantidad")
+        if document_type.upper() == "PL":
+            volume = optional_decimal(line.get("volume_total"), "volume_total")
+            if volume is None or volume <= 0:
+                missing.append("volumen total")
+        elif document_type.upper() == "INVOICE":
+            total = optional_decimal(line.get("total_value"), "total_value")
+            price = optional_decimal(line.get("unit_price"), "unit_price")
+            if (total is None or total <= 0) and (price is None or price <= 0):
+                missing.append("precio unitario o valor total")
+        if missing:
+            issues.append({
+                "sku": line.get("sku"),
+                "description": line.get("description_es") or line.get("description_en"),
+                "container": line.get("container"),
+                "source_row": line.get("source_row") or line.get("fila_origen"),
+                "sheet": line.get("sheet") or line.get("hoja"),
+                "document": line.get("document") or line.get("documento_origen") or filename,
+                "document_type": document_type.upper(),
+                "fields": missing,
+                "message": f"Faltan datos válidos: {', '.join(missing)}",
+            })
+    return issues
+
+
 def _find_header_rows(sheet) -> list[tuple[int, dict[str, int]]]:
     found = []
     for row in range(1, min(sheet.max_row, 80) + 1):
@@ -129,31 +258,54 @@ def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
             lines: list[dict] = []
             empty_run = 0
             for row in range(header_row + 1, next_header):
-                sku = _merged_value(value_sheet, row, mapping["sku"])
-                qty = decimal(_merged_value(value_sheet, row, mapping["quantity"]))
-                if not sku or qty <= 0:
+                sku, _ = _safe_formula_value(formula_sheet, value_sheet, row, mapping["sku"])
+                probes = []
+                for probe_field in ("quantity", "description_en", "description_es"):
+                    if mapping.get(probe_field):
+                        probe, _ = _safe_formula_value(formula_sheet, value_sheet, row, mapping[probe_field])
+                        probes.append(probe)
+                row_text = " ".join(normalize_header(formula_sheet.cell(row, col).value) for col in range(1, min(formula_sheet.max_column, 40) + 1))
+                total_row = not sku and any(word in row_text.split() for word in ("total", "subtotal"))
+                if (not sku and not any(value not in (None, "") for value in probes)) or total_row:
                     empty_run += 1
                     if empty_run >= 2 and lines:
                         segments.append(lines)
                         lines = []
                     continue
                 empty_run = 0
-                line = {"source_row": row, "sku": str(sku).strip()}
+                line = {"source_row": row, "sheet": formula_sheet.title, "document": filename,
+                        "sku": str(sku).strip() if sku is not None else None, "source_cells": {}}
                 for field, col in mapping.items():
                     if field == "sku":
                         continue
-                    raw = _merged_value(value_sheet, row, col)
+                    anchor_row, anchor_col = _merged_anchor(formula_sheet, row, col)
+                    raw_formula = formula_sheet.cell(anchor_row, anchor_col).value
+                    cached = value_sheet.cell(anchor_row, anchor_col).value
+                    raw, value_source = _safe_formula_value(formula_sheet, value_sheet, row, col)
+                    line["source_cells"][field] = {
+                        "coordinate": formula_sheet.cell(anchor_row, anchor_col).coordinate,
+                        "raw": raw_formula,
+                        "cached": cached,
+                        "value_source": value_source,
+                    }
                     if field in {"quantity", "boxes", "gross_weight", "net_weight", "volume_per_box", "volume_total", "unit_price", "total_value"}:
-                        line[field] = decimal(raw)
+                        line[field] = optional_decimal(raw, field)
                     else:
                         line[field] = str(raw).strip() if raw is not None else None
-                if line.get("volume_total", ZERO) <= 0 and line.get("volume_per_box", ZERO) > 0 and line.get("boxes", ZERO) > 0:
+                qty = line.get("quantity")
+                volume = line.get("volume_total")
+                per_box = line.get("volume_per_box")
+                boxes = line.get("boxes")
+                if (volume is None or volume <= 0) and per_box is not None and per_box > 0 and boxes is not None and boxes > 0:
                     line["volume_total"] = line["volume_per_box"] * line["boxes"]
                     line["volume_source"] = "calculated_box_volume"
                 else:
-                    line["volume_source"] = "document"
-                if line.get("total_value", ZERO) <= 0 and line.get("unit_price", ZERO) > 0:
+                    line["volume_source"] = line["source_cells"].get("volume_total", {}).get("value_source", "document")
+                total = line.get("total_value")
+                price = line.get("unit_price")
+                if (total is None or total <= 0) and price is not None and price > 0 and qty is not None and qty > 0:
                     line["total_value"] = line["unit_price"] * qty
+                    line["total_value_source"] = "calculated_unit_price"
                 lines.append(line)
             if lines:
                 segments.append(lines)
@@ -169,8 +321,9 @@ def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
                     "mapping": mapping,
                     "line_count": len(lines),
                     "container_count": container_count,
-                    "quantity_total": sum((x["quantity"] for x in lines), ZERO),
-                    "volume_total": sum((x.get("volume_total", ZERO) for x in lines), ZERO),
+                    "quantity_total": sum((x["quantity"] for x in lines if x.get("quantity") is not None), ZERO),
+                    "volume_total": sum((x["volume_total"] for x in lines if x.get("volume_total") is not None), ZERO),
+                    "validation_issues": line_validation_issues(lines, document_type, filename),
                     "lines": lines,
                 })
         sheets.append({"name": formula_sheet.title, "blocks": blocks})
@@ -269,7 +422,21 @@ def calculate_costs(lines: list[dict], expenses: list[dict], exchange_rate: Any)
         if volume <= 0:
             volume = decimal(line.get("volume_per_box")) * decimal(line.get("boxes"))
         if qty <= 0 or volume <= 0:
-            raise ValueError(f"La línea {line_id} requiere cantidad y volumen válidos")
+            missing = []
+            if qty <= 0:
+                missing.append("cantidad")
+            if volume <= 0:
+                missing.append("volumen total")
+            context = [f"SKU {line.get('sku') or 'sin SKU'}"]
+            if line.get("description") or line.get("descripcion_es"):
+                context.append(str(line.get("description") or line.get("descripcion_es")))
+            if line.get("container") or line.get("contenedor"):
+                context.append(f"contenedor {line.get('container') or line.get('contenedor')}")
+            if line.get("source_row") or line.get("fila_origen"):
+                context.append(f"fila {line.get('source_row') or line.get('fila_origen')}")
+            if line.get("document") or line.get("documento_origen"):
+                context.append(f"documento {line.get('document') or line.get('documento_origen')}")
+            raise ValueError(f"{', '.join(context)}: requiere {', '.join(missing)} válidos")
         total_usd = decimal(line.get("total_value"))
         if total_usd <= 0:
             total_usd = decimal(line.get("unit_price")) * qty
@@ -284,8 +451,13 @@ def calculate_costs(lines: list[dict], expenses: list[dict], exchange_rate: Any)
         percentage = decimal(expense.get("percentage"))
         base_amount = decimal(expense.get("percentage_base"))
         amount = fixed + (base_amount * percentage / Decimal("100"))
-        expense_rate = decimal(expense.get("exchange_rate"), rate if currency == "USD" else Decimal("1"))
-        total_clp = amount * (expense_rate if currency != "CLP" else Decimal("1"))
+        if currency == "CLP":
+            expense_rate = Decimal("1")
+        else:
+            expense_rate = decimal(expense.get("exchange_rate"), rate if currency == "USD" else ZERO)
+            if expense_rate <= 0:
+                raise ValueError(f"{expense.get('name') or expense_id}: falta un tipo de cambio válido para {currency}")
+        total_clp = amount * expense_rate
         if not expense.get("capitalizable", True):
             expense_totals[expense_id] = {"name": expense.get("name"), "total_clp": total_clp, "allocated_clp": ZERO, "capitalizable": False}
             continue
@@ -293,7 +465,8 @@ def calculate_costs(lines: list[dict], expenses: list[dict], exchange_rate: Any)
         containers = {str(x) for x in scope.get("containers", [])}
         skus = {str(x) for x in scope.get("skus", [])}
         line_ids = {str(x) for x in scope.get("line_ids", [])}
-        eligible = [line for line in normalized if (not containers or str(line.get("container")) in containers) and (not skus or str(line.get("sku")) in skus) and (not line_ids or line["id"] in line_ids)]
+        document_ids = {str(x) for x in scope.get("document_ids", [])}
+        eligible = [line for line in normalized if (not containers or str(line.get("container")) in containers) and (not skus or str(line.get("sku")) in skus) and (not line_ids or line["id"] in line_ids) and (not document_ids or str(line.get("document_id")) in document_ids)]
         allocation = _allocate_money(total_clp, [(line["id"], line["volume_total"]) for line in eligible])
         for line in normalized:
             line["expense_allocations"][expense_id] = allocation.get(line["id"], ZERO)
@@ -326,7 +499,11 @@ def calculate_costs(lines: list[dict], expenses: list[dict], exchange_rate: Any)
             "final_total_clp": total,
             "final_unit_cost_clp": total / bucket["quantity"],
         })
-    return {"exchange_rate": rate, "lines": normalized, "expenses": expense_totals, "results": results, "allocated_total_clp": sum((x["allocated_clp"] for x in expense_totals.values()), ZERO)}
+    base_total = sum((line["base_total_clp"] for line in normalized), ZERO)
+    expenses_total = sum((x["allocated_clp"] for x in expense_totals.values()), ZERO)
+    return {"exchange_rate": rate, "lines": normalized, "expenses": expense_totals, "results": results,
+            "base_total_clp": base_total, "allocated_total_clp": expenses_total,
+            "total_cost_clp": base_total + expenses_total}
 
 
 @dataclass(frozen=True)

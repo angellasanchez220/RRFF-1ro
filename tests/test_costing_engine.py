@@ -10,6 +10,8 @@ from api.services.costing_engine import (
     calculate_costs,
     consume_fifo,
     inspect_workbook,
+    line_validation_issues,
+    optional_decimal,
     reconcile_documents,
     select_block,
     weighted_exchange_rate,
@@ -51,6 +53,20 @@ def test_container_scope_only_allocates_to_eligible_lines():
             {"id": "b", "sku": "B", "container": "C2", "quantity": 10, "volume_total": 8, "total_value": 10},
         ],
         [{"id": "storage", "name": "Almacenaje C1", "amount": 500, "currency": "CLP", "scope": {"containers": ["C1"]}, "capitalizable": True}],
+        1,
+    )
+    by_sku = {row["sku"]: row for row in result["results"]}
+    assert by_sku["A"]["expenses_total_clp"] == Decimal("500.00")
+    assert by_sku["B"]["expenses_total_clp"] == Decimal("0")
+
+
+def test_document_scope_only_allocates_to_selected_packing_list():
+    result = calculate_costs(
+        [
+            {"id": "a", "document_id": "pl-1", "sku": "A", "quantity": 10, "volume_total": 2, "total_value": 10},
+            {"id": "b", "document_id": "pl-2", "sku": "B", "quantity": 10, "volume_total": 8, "total_value": 10},
+        ],
+        [{"id": "freight", "name": "Flete PL 1", "amount": 500, "currency": "CLP", "scope": {"document_ids": ["pl-1"]}, "capitalizable": True}],
         1,
     )
     by_sku = {row["sku"]: row for row in result["results"]}
@@ -131,6 +147,60 @@ def test_importer_separates_container_detail_from_consolidated_block():
     assert selected["volume_total"] == 3
 
 
+def test_importer_evaluates_simple_formulas_without_cached_results():
+    wb = Workbook(); ws = wb.active
+    ws.append(["Item no.", "Description", "Description", "Qty", "UNIT", "CTN", None, "Volume"])
+    ws.append(["A", "English", "Español", 10, "PCS", 2, "=0.5", "=G2*F2"])
+    output = io.BytesIO(); wb.save(output)
+    block = select_block(inspect_workbook(output.getvalue(), "formula.xlsx", "PL"))
+    assert block["lines"][0]["volume_per_box"] == Decimal("0.5")
+    assert block["lines"][0]["volume_total"] == Decimal("1.0")
+    assert block["lines"][0]["source_cells"]["volume_total"]["value_source"] == "calculated_formula"
+
+
+def test_invalid_document_line_is_retained_and_identified_for_review():
+    wb = Workbook(); ws = wb.active
+    ws.append(["Item no.", "Description", "Description", "Qty", "UNIT", "CTN", None, "Volume", "Container No."])
+    ws.append(["SKU-X", "English", "Producto X", 10, "PCS", 2, None, None, "CONT-1"])
+    output = io.BytesIO(); wb.save(output)
+    block = select_block(inspect_workbook(output.getvalue(), "packing-list.xlsx", "PL"))
+    assert block["line_count"] == 1
+    assert block["lines"][0]["volume_total"] is None
+    assert block["validation_issues"][0] == {
+        "sku": "SKU-X", "description": "Producto X", "container": "CONT-1", "source_row": 2,
+        "sheet": "Sheet", "document": "packing-list.xlsx", "document_type": "PL",
+        "fields": ["volumen total"], "message": "Faltan datos válidos: volumen total",
+    }
+
+
+def test_product_row_without_sku_is_not_silently_discarded():
+    wb = Workbook(); ws = wb.active
+    ws.append(["Item no.", "Description", "Description", "Qty", "UNIT", "CTN", None, "Volume"])
+    ws.append([None, "English", "Producto sin código", 10, "PCS", 2, 0.5, 1])
+    output = io.BytesIO(); wb.save(output)
+    block = select_block(inspect_workbook(output.getvalue(), "missing-sku.xlsx", "PL"))
+    assert block["line_count"] == 1
+    assert block["lines"][0]["sku"] is None
+    assert block["validation_issues"][0]["fields"] == ["SKU"]
+
+
+def test_calculation_error_uses_human_document_context():
+    with pytest.raises(ValueError) as error:
+        calculate_costs([{"id": "line_internal", "sku": "SKU-X", "description": "Producto X",
+                          "container": "CONT-1", "source_row": 22, "document": "PL real.xlsx",
+                          "quantity": 10, "volume_total": None, "total_value": 5}], [], 900)
+    message = str(error.value)
+    assert "line_internal" not in message
+    assert "SKU SKU-X" in message and "Producto X" in message
+    assert "contenedor CONT-1" in message and "fila 22" in message and "documento PL real.xlsx" in message
+
+
+def test_decimal_formats_preserve_missing_and_chilean_decimals():
+    assert optional_decimal(None, "volume_total") is None
+    assert optional_decimal("1,234", "volume_total") == Decimal("1.234")
+    assert optional_decimal("1,234", "quantity") == Decimal("1234")
+
+
 @pytest.mark.skipif(not os.getenv("COSTEO_REAL_PL") or not os.getenv("COSTEO_REAL_INVOICE"), reason="Archivos comerciales reales no disponibles en CI")
 def test_real_reference_workbooks_are_compatible():
     pl = inspect_workbook(Path(os.environ["COSTEO_REAL_PL"]).read_bytes(), "pl.xlsx", "PL")
@@ -142,3 +212,22 @@ def test_real_reference_workbooks_are_compatible():
     assert invoice_block["line_count"] == 20
     assert invoice_block["quantity_total"] == Decimal("156500")
     assert len(reconcile_documents(pl_block["lines"], invoice_block["lines"])) == 1
+    assert not line_validation_issues(pl_block["lines"], "PL", "pl.xlsx")
+    assert not line_validation_issues(invoice_block["lines"], "INVOICE", "invoice.xlsx")
+
+    invoice_by_sku = {}
+    pl_by_sku = {}
+    for line in invoice_block["lines"]:
+        bucket = invoice_by_sku.setdefault(line["sku"], Decimal("0"))
+        invoice_by_sku[line["sku"]] = bucket + line["total_value"]
+    for line in pl_block["lines"]:
+        pl_by_sku[line["sku"]] = pl_by_sku.get(line["sku"], Decimal("0")) + line["quantity"]
+    costing_lines = [{**line, "id": f"real-{index}",
+                      "total_value": invoice_by_sku[line["sku"]] * line["quantity"] / pl_by_sku[line["sku"]]}
+                     for index, line in enumerate(pl_block["lines"])]
+    result = calculate_costs(costing_lines, [{"name": "Flete", "amount": 1000000, "currency": "CLP"}], Decimal("935.5"))
+    assert len(result["lines"]) == 20
+    assert result["allocated_total_clp"] == Decimal("1000000.00")
+    expected_base = sum(invoice_by_sku.values(), Decimal("0")) * Decimal("935.5")
+    assert abs(result["base_total_clp"] - expected_base) <= Decimal("0.00000020")
+    assert result["total_cost_clp"] == result["base_total_clp"] + Decimal("1000000.00")

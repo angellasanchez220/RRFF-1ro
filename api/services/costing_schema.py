@@ -75,6 +75,24 @@ def costing_schema_migrations() -> list[str]:
         "CREATE INDEX IF NOT EXISTS idx_costeo_lineas_op_fuente ON costeo_lineas(operacion_id, tipo_fuente)",
         "CREATE INDEX IF NOT EXISTS idx_costeo_lineas_sku ON costeo_lineas(sku)",
         "CREATE INDEX IF NOT EXISTS idx_costeo_lineas_contenedor ON costeo_lineas(operacion_id, contenedor)",
+        # Los vacíos documentales deben conservarse como NULL para que la
+        # revisión los distinga de un cero real. No se modifica ningún borrador.
+        "ALTER TABLE costeo_lineas ALTER COLUMN cantidad DROP NOT NULL",
+        "ALTER TABLE costeo_lineas ALTER COLUMN cantidad DROP DEFAULT",
+        "ALTER TABLE costeo_lineas ALTER COLUMN cajas DROP NOT NULL",
+        "ALTER TABLE costeo_lineas ALTER COLUMN cajas DROP DEFAULT",
+        "ALTER TABLE costeo_lineas ALTER COLUMN peso_bruto DROP NOT NULL",
+        "ALTER TABLE costeo_lineas ALTER COLUMN peso_bruto DROP DEFAULT",
+        "ALTER TABLE costeo_lineas ALTER COLUMN peso_neto DROP NOT NULL",
+        "ALTER TABLE costeo_lineas ALTER COLUMN peso_neto DROP DEFAULT",
+        "ALTER TABLE costeo_lineas ALTER COLUMN volumen_caja DROP NOT NULL",
+        "ALTER TABLE costeo_lineas ALTER COLUMN volumen_caja DROP DEFAULT",
+        "ALTER TABLE costeo_lineas ALTER COLUMN volumen_total DROP NOT NULL",
+        "ALTER TABLE costeo_lineas ALTER COLUMN volumen_total DROP DEFAULT",
+        "ALTER TABLE costeo_lineas ALTER COLUMN precio_unitario DROP NOT NULL",
+        "ALTER TABLE costeo_lineas ALTER COLUMN precio_unitario DROP DEFAULT",
+        "ALTER TABLE costeo_lineas ALTER COLUMN valor_total DROP NOT NULL",
+        "ALTER TABLE costeo_lineas ALTER COLUMN valor_total DROP DEFAULT",
         """
         CREATE TABLE IF NOT EXISTS costeo_discrepancias (
             id TEXT PRIMARY KEY,

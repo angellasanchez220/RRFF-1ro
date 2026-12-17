@@ -23,6 +23,7 @@ from api.routes.auth import require_authenticated, require_permission
 from api.services.costing_engine import (
     calculate_costs,
     inspect_workbook,
+    line_validation_issues,
     reconcile_documents,
     select_block,
     weighted_exchange_rate,
@@ -112,6 +113,7 @@ class ExpenseInput(BaseModel):
     alcance: dict = Field(default_factory=dict)
     incorporable: bool = True
     observaciones: str = ""
+    documento_id: str | None = None
 
 
 class CalculateInput(BaseModel):
@@ -198,7 +200,10 @@ async def preview_documents(
     pl = inspect_workbook(pl_content, packing_list.filename or "packing-list.xlsx", "PL")
     inv = inspect_workbook(invoice_content, invoice.filename or "invoice.xlsx", "INVOICE")
     pl_block, invoice_block = select_block(pl), select_block(inv)
-    return {"packing_list": pl, "invoice": inv, "suggested": {"pl_block_id": pl_block["id"], "invoice_block_id": invoice_block["id"]}, "discrepancies": reconcile_documents(pl_block["lines"], invoice_block["lines"])}
+    return {"packing_list": pl, "invoice": inv,
+            "suggested": {"pl_block_id": pl_block["id"], "invoice_block_id": invoice_block["id"]},
+            "validation_issues": pl_block.get("validation_issues", []) + invoice_block.get("validation_issues", []),
+            "discrepancies": reconcile_documents(pl_block["lines"], invoice_block["lines"])}
 
 
 @router.post("/operations")
@@ -237,7 +242,14 @@ async def upload_document(
     with engine.begin() as conn:
         existing = conn.execute(text("SELECT id FROM costeo_documentos WHERE operacion_id=:op AND tipo=:type AND sha256=:hash"), {"op": operation_id, "type": tipo.upper(), "hash": digest}).fetchone()
         if existing:
-            return {"id": existing.id, "duplicate": True, "inspection": inspection}
+            imported = conn.execute(text("""
+                SELECT l.id,l.fila_origen,l.sku,l.cantidad,l.cajas,l.volumen_caja,l.volumen_total,l.contenedor,
+                       d.nombre_original AS documento_origen
+                FROM costeo_lineas l JOIN costeo_documentos d ON d.id=l.documento_id
+                WHERE l.documento_id=:doc AND l.activa ORDER BY l.fila_origen,l.id
+            """), {"doc": existing.id}).fetchall()
+            return {"id": existing.id, "duplicate": True, "inspection": inspection,
+                    "selected_block": selected, "imported_lines": [_rowdict(row) for row in imported]}
         conn.execute(text("""
             INSERT INTO costeo_documentos(id,operacion_id,tipo,nombre_original,ruta_almacenamiento,sha256,mime_type,tamano_bytes,metadata,cargado_por)
             VALUES (:id,:op,:type,:name,:path,:hash,:mime,:size,CAST(:metadata AS JSONB),:user)
@@ -251,10 +263,20 @@ async def upload_document(
                         contenedor,sello,precio_unitario,valor_total,moneda,datos_originales)
                     VALUES (:id,:op,:doc,:source,:sheet,:row,:block,:kind,:sku,:en,:es,:qty,:unit,:boxes,:gross,:net,:box_volume,
                         :volume,:container,:seal,:price,:total,:currency,CAST(:original AS JSONB))
-                """), {"id": line_id, "op": operation_id, "doc": document_id, "source": tipo.upper(), "sheet": selected["sheet"], "row": source["source_row"], "block": selected["id"], "kind": selected["kind"], "sku": source.get("sku"), "en": source.get("description_en"), "es": source.get("description_es"), "qty": source.get("quantity", 0), "unit": source.get("unit"), "boxes": source.get("boxes", 0), "gross": source.get("gross_weight", 0), "net": source.get("net_weight", 0), "box_volume": source.get("volume_per_box", 0), "volume": source.get("volume_total", 0), "container": source.get("container"), "seal": source.get("seal"), "price": source.get("unit_price", 0), "total": source.get("total_value", 0), "currency": "USD", "original": _json(source)})
+                """), {"id": line_id, "op": operation_id, "doc": document_id, "source": tipo.upper(), "sheet": selected["sheet"], "row": source["source_row"], "block": selected["id"], "kind": selected["kind"], "sku": source.get("sku"), "en": source.get("description_en"), "es": source.get("description_es"), "qty": source.get("quantity"), "unit": source.get("unit"), "boxes": source.get("boxes"), "gross": source.get("gross_weight"), "net": source.get("net_weight"), "box_volume": source.get("volume_per_box"), "volume": source.get("volume_total"), "container": source.get("container"), "seal": source.get("seal"), "price": source.get("unit_price"), "total": source.get("total_value"), "currency": "USD", "original": _json(source)})
         _audit(conn, "DOCUMENTO", document_id, "CARGAR", user, {"tipo": tipo, "nombre": file.filename, "sha256": digest})
     _refresh_discrepancies(operation_id)
-    return {"id": document_id, "duplicate": False, "inspection": inspection, "selected_block": selected}
+    imported_lines = []
+    if selected:
+        with engine.connect() as conn:
+            imported_lines = [_rowdict(row) for row in conn.execute(text("""
+                SELECT l.id,l.fila_origen,l.sku,l.cantidad,l.cajas,l.volumen_caja,l.volumen_total,l.contenedor,
+                       d.nombre_original AS documento_origen
+                FROM costeo_lineas l JOIN costeo_documentos d ON d.id=l.documento_id
+                WHERE l.documento_id=:doc AND l.activa ORDER BY l.fila_origen,l.id
+            """), {"doc": document_id}).fetchall()]
+    return {"id": document_id, "duplicate": False, "inspection": inspection,
+            "selected_block": selected, "imported_lines": imported_lines}
 
 
 def _refresh_discrepancies(operation_id: str):
@@ -317,7 +339,12 @@ def list_operation_lines(operation_id: str, source: str | None = None, _: dict =
     if source:
         params["source"] = source.upper()
     with engine.connect() as conn:
-        rows = conn.execute(text(f"SELECT * FROM costeo_lineas WHERE operacion_id=:op AND activa{clause} ORDER BY tipo_fuente,hoja,fila_origen,id"), params).fetchall()
+        rows = conn.execute(text(f"""
+            SELECT l.*,d.nombre_original AS documento_origen
+            FROM costeo_lineas l LEFT JOIN costeo_documentos d ON d.id=l.documento_id
+            WHERE l.operacion_id=:op AND l.activa{clause}
+            ORDER BY l.tipo_fuente,l.hoja,l.fila_origen,l.id
+        """), params).fetchall()
     return [_rowdict(row) for row in rows]
 
 
@@ -410,10 +437,41 @@ def save_expenses(operation_id: str, expenses: list[ExpenseInput], payload: dict
         conn.execute(text("DELETE FROM costeo_gastos WHERE operacion_id=:op"), {"op": operation_id})
         for expense in expenses:
             values = expense.model_dump()
+            fixed = Decimal(str(values["monto"] or 0))
+            percentage = Decimal(str(values["porcentaje"] or 0))
+            if fixed > 0 and percentage > 0:
+                raise HTTPException(409, f"{values['nombre']}: selecciona monto fijo o porcentaje, no ambos")
+            if fixed <= 0 and percentage <= 0:
+                raise HTTPException(409, f"{values['nombre']}: ingresa un monto fijo o porcentaje válido")
+            if percentage > 0 and Decimal(str(values["base_porcentaje"] or 0)) <= 0:
+                raise HTTPException(409, f"{values['nombre']}: el porcentaje requiere una base monetaria válida")
+            scope = values["alcance"] or {}
+            scope_type = str(scope.get("type") or "operation")
+            if scope_type not in {"operation", "pl", "container", "sku"}:
+                raise HTTPException(409, f"{values['nombre']}: alcance no válido")
+            if scope_type == "container" and not scope.get("containers"):
+                raise HTTPException(409, f"{values['nombre']}: selecciona al menos un contenedor")
+            if scope_type == "sku" and not scope.get("skus"):
+                raise HTTPException(409, f"{values['nombre']}: selecciona al menos un SKU")
+            if scope_type == "pl" and not scope.get("document_ids"):
+                raise HTTPException(409, f"{values['nombre']}: selecciona el Packing List aplicable")
+            scoped_documents = [str(item) for item in scope.get("document_ids", [])]
+            if scoped_documents:
+                valid_documents = conn.execute(text("""
+                    SELECT COUNT(*) FROM costeo_documentos
+                    WHERE operacion_id=:op AND tipo='PL'
+                      AND id IN (
+                          SELECT jsonb_array_elements_text(CAST(:ids AS JSONB))
+                      )
+                """), {"op": operation_id, "ids": _json(scoped_documents)}).scalar()
+                if int(valid_documents or 0) != len(set(scoped_documents)):
+                    raise HTTPException(409, f"{values['nombre']}: el alcance contiene un Packing List ajeno a la operación")
+            if values["documento_id"] and not conn.execute(text("SELECT 1 FROM costeo_documentos WHERE id=:id AND operacion_id=:op"), {"id": values["documento_id"], "op": operation_id}).fetchone():
+                raise HTTPException(409, f"{values['nombre']}: el respaldo no pertenece a esta operación")
             conn.execute(text("""
-                INSERT INTO costeo_gastos(id,operacion_id,catalogo_id,nombre,categoria,monto,porcentaje,base_porcentaje,base_descripcion,moneda,tipo_cambio,alcance,incorporable,observaciones,creado_por)
-                VALUES (:id,:op,:catalog,:name,:category,:amount,:percent,:base,:base_desc,:currency,:rate,CAST(:scope AS JSONB),:capitalizable,:notes,:user)
-            """), {"id": values["id"] or _id("exp"), "op": operation_id, "catalog": values["catalogo_id"], "name": values["nombre"], "category": values["categoria"], "amount": values["monto"], "percent": values["porcentaje"], "base": values["base_porcentaje"], "base_desc": values["base_descripcion"], "currency": values["moneda"].upper(), "rate": values["tipo_cambio"], "scope": _json(values["alcance"]), "capitalizable": values["incorporable"], "notes": values["observaciones"], "user": user})
+                INSERT INTO costeo_gastos(id,operacion_id,catalogo_id,nombre,categoria,monto,porcentaje,base_porcentaje,base_descripcion,moneda,tipo_cambio,alcance,incorporable,observaciones,documento_id,creado_por)
+                VALUES (:id,:op,:catalog,:name,:category,:amount,:percent,:base,:base_desc,:currency,:rate,CAST(:scope AS JSONB),:capitalizable,:notes,:document,:user)
+            """), {"id": values["id"] or _id("exp"), "op": operation_id, "catalog": values["catalogo_id"], "name": values["nombre"], "category": values["categoria"], "amount": values["monto"], "percent": values["porcentaje"], "base": values["base_porcentaje"], "base_desc": values["base_descripcion"], "currency": values["moneda"].upper(), "rate": values["tipo_cambio"], "scope": _json(values["alcance"]), "capitalizable": values["incorporable"], "notes": values["observaciones"], "document": values["documento_id"], "user": user})
         _audit(conn, "OPERACION", operation_id, "MODIFICAR_GASTOS", user, {"cantidad": len(expenses)})
     return {"ok": True}
 
@@ -425,9 +483,12 @@ def _calculation_data(operation_id: str, explicit_rate: Decimal | None = None) -
                 SELECT operacion_id,sku,SUM(cantidad) AS cantidad
                 FROM costeo_lineas WHERE tipo_fuente='PL' AND activa GROUP BY operacion_id,sku
             )
-            SELECT p.id,p.sku,p.cantidad AS quantity,p.cajas AS boxes,p.volumen_total,p.contenedor,
+            SELECT p.id,p.sku,p.descripcion_es AS description,p.cantidad AS quantity,p.cajas AS boxes,
+                   p.volumen_caja AS volume_per_box,p.volumen_total,p.contenedor AS container,
+                   p.documento_id,p.fila_origen AS source_row,d.nombre_original AS document,
                    CASE WHEN pt.cantidad>0 THEN COALESCE(i.valor_total,0)*p.cantidad/pt.cantidad ELSE 0 END AS total_value
             FROM costeo_lineas p
+            LEFT JOIN costeo_documentos d ON d.id=p.documento_id
             LEFT JOIN (
                 SELECT operacion_id,sku,SUM(valor_total) AS valor_total,
                        CASE WHEN SUM(cantidad)>0 THEN SUM(valor_total)/SUM(cantidad) ELSE 0 END AS precio_unitario
@@ -438,10 +499,20 @@ def _calculation_data(operation_id: str, explicit_rate: Decimal | None = None) -
         """), {"op": operation_id}).fetchall()
         payments = [_rowdict(row) for row in conn.execute(text("SELECT monto_usd AS amount_usd,monto_clp AS amount_clp,tipo_cambio AS exchange_rate FROM costeo_pagos WHERE operacion_id=:op"), {"op": operation_id}).fetchall()]
         expenses = [_rowdict(row) for row in conn.execute(text("SELECT id,nombre AS name,monto AS amount,porcentaje AS percentage,base_porcentaje AS percentage_base,moneda AS currency,tipo_cambio AS exchange_rate,alcance AS scope,incorporable AS capitalizable FROM costeo_gastos WHERE operacion_id=:op"), {"op": operation_id}).fetchall()]
+    calculation_lines = [_rowdict(row) for row in rows]
+    invalid = line_validation_issues(calculation_lines, "PL")
+    if invalid:
+        issue = invalid[0]
+        context = [f"SKU {issue.get('sku') or 'sin SKU'}"]
+        if issue.get("description"): context.append(issue["description"])
+        if issue.get("container"): context.append(f"contenedor {issue['container']}")
+        if issue.get("source_row"): context.append(f"fila {issue['source_row']}")
+        if issue.get("document"): context.append(f"documento {issue['document']}")
+        raise HTTPException(409, f"{', '.join(context)}: {issue['message']}. Vuelve a Cruce para corregirla.")
     rate = explicit_rate or weighted_exchange_rate(payments)
     if not rate:
         raise HTTPException(409, "Falta un tipo de cambio efectivo o estimado")
-    return calculate_costs([_rowdict(row) for row in rows], expenses, rate)
+    return calculate_costs(calculation_lines, expenses, rate)
 
 
 @router.post("/operations/{operation_id}/calculate")
