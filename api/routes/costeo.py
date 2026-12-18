@@ -15,6 +15,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -26,6 +28,7 @@ from api.services.costing_engine import (
     line_validation_issues,
     normalize_costing_line,
     normalize_line_correction,
+    payment_reconciliation,
     prepare_calculation_lines,
     reconcile_documents,
     select_block,
@@ -51,6 +54,11 @@ def _json(value: Any) -> str:
 def _safe_name(filename: str) -> str:
     name = Path(filename or "documento").name
     return re.sub(r"[^A-Za-z0-9._ -]+", "_", name)[:180]
+
+
+def _format_decimal_cl(value: Any, digits: int = 2) -> str:
+    formatted = f"{Decimal(str(value or 0)):,.{digits}f}"
+    return formatted.replace(",", "_").replace(".", ",").replace("_", ".")
 
 
 def _store(content: bytes, filename: str, operation_id: str) -> tuple[Path, str]:
@@ -100,6 +108,7 @@ class PaymentInput(BaseModel):
     monto_clp: Decimal | None = None
     es_estimacion: bool = False
     observaciones: str = ""
+    documento_id: str | None = None
 
 
 class ExpenseInput(BaseModel):
@@ -159,6 +168,13 @@ class CatalogInput(BaseModel):
     categoria: str = "Otros gastos"
     activo: bool = True
     configuracion: dict = Field(default_factory=dict)
+
+
+class ExpenseTemplateInput(BaseModel):
+    nombre: str
+    descripcion: str = ""
+    items: list[dict] = Field(default_factory=list)
+    activo: bool = True
 
 
 class OpeningLine(BaseModel):
@@ -331,8 +347,10 @@ def get_operation(operation_id: str, _: dict = Depends(require_authenticated)):
         discrepancies = conn.execute(text("SELECT * FROM costeo_discrepancias WHERE operacion_id=:id ORDER BY creado_en"), {"id": operation_id}).fetchall()
         payments = conn.execute(text("SELECT * FROM costeo_pagos WHERE operacion_id=:id ORDER BY fecha NULLS LAST,creado_en"), {"id": operation_id}).fetchall()
         expenses = conn.execute(text("SELECT * FROM costeo_gastos WHERE operacion_id=:id ORDER BY creado_en"), {"id": operation_id}).fetchall()
+        invoice_total = _invoice_total(conn, operation_id)
     payment_data = [_rowdict(row) for row in payments]
-    return {"operation": _rowdict(operation), "documents": [_rowdict(row) for row in documents], "discrepancies": [_rowdict(row) for row in discrepancies], "payments": payment_data, "expenses": [_rowdict(row) for row in expenses], "effective_exchange_rate": weighted_exchange_rate(payment_data)}
+    payment_summary = payment_reconciliation(invoice_total, payment_data)
+    return {"operation": _rowdict(operation), "documents": [_rowdict(row) for row in documents], "discrepancies": [_rowdict(row) for row in discrepancies], "payments": payment_data, "expenses": [_rowdict(row) for row in expenses], **payment_summary}
 
 
 @router.get("/operations/{operation_id}/lines")
@@ -423,18 +441,27 @@ def save_payments(operation_id: str, payments: list[PaymentInput], payload: dict
                 if amount > 0 and abs(amount - derived) > Decimal("0.01"):
                     raise HTTPException(409, "El monto USD y el porcentaje del pago no son consistentes")
                 values["monto_usd"] = amount or derived
+            elif amount > 0 and invoice_total > 0:
+                values["porcentaje"] = amount / invoice_total * Decimal("100")
             rate, clp = values["tipo_cambio"], values["monto_clp"]
             if rate and clp and abs(Decimal(str(clp)) - Decimal(str(values["monto_usd"])) * Decimal(str(rate))) > Decimal("1"):
                 raise HTTPException(409, "El monto CLP no coincide con USD × tipo de cambio")
+            if rate and not clp:
+                values["monto_clp"] = Decimal(str(values["monto_usd"])) * Decimal(str(rate))
+            if values["documento_id"] and not conn.execute(text("SELECT 1 FROM costeo_documentos WHERE id=:id AND operacion_id=:op"), {"id": values["documento_id"], "op": operation_id}).fetchone():
+                raise HTTPException(409, "El respaldo del pago no pertenece a esta operación")
+            if Decimal(str(values["monto_usd"] or 0)) <= 0:
+                continue
             normalized_payments.append(values)
         conn.execute(text("DELETE FROM costeo_pagos WHERE operacion_id=:op"), {"op": operation_id})
         for values in normalized_payments:
             conn.execute(text("""
-                INSERT INTO costeo_pagos(id,operacion_id,fecha,monto_usd,porcentaje,tipo_cambio,monto_clp,es_estimacion,observaciones,creado_por)
-                VALUES (:id,:op,:date,:usd,:percent,:rate,:clp,:estimate,:notes,:user)
-            """), {"id": values["id"] or _id("pay"), "op": operation_id, "date": values["fecha"], "usd": values["monto_usd"], "percent": values["porcentaje"], "rate": values["tipo_cambio"], "clp": values["monto_clp"], "estimate": values["es_estimacion"], "notes": values["observaciones"], "user": user})
+                INSERT INTO costeo_pagos(id,operacion_id,fecha,monto_usd,porcentaje,tipo_cambio,monto_clp,es_estimacion,observaciones,documento_id,creado_por)
+                VALUES (:id,:op,:date,:usd,:percent,:rate,:clp,:estimate,:notes,:document,:user)
+            """), {"id": values["id"] or _id("pay"), "op": operation_id, "date": values["fecha"], "usd": values["monto_usd"], "percent": values["porcentaje"], "rate": values["tipo_cambio"], "clp": values["monto_clp"], "estimate": values["es_estimacion"], "notes": values["observaciones"], "document": values["documento_id"], "user": user})
         _audit(conn, "OPERACION", operation_id, "MODIFICAR_PAGOS", user, {"cantidad": len(payments)})
-    return {"ok": True, "effective_exchange_rate": weighted_exchange_rate([{"amount_usd": item["monto_usd"], "amount_clp": item["monto_clp"], "exchange_rate": item["tipo_cambio"]} for item in normalized_payments])}
+    summary = payment_reconciliation(invoice_total, normalized_payments)
+    return {"ok": True, **summary}
 
 
 @router.put("/operations/{operation_id}/expenses")
@@ -495,7 +522,15 @@ def _calculation_data(operation_id: str, explicit_rate: Decimal | None = None) -
             ORDER BY l.tipo_fuente,l.fila_origen,l.id
         """), {"op": operation_id}).fetchall()
         payments = [_rowdict(row) for row in conn.execute(text("SELECT monto_usd AS amount_usd,monto_clp AS amount_clp,tipo_cambio AS exchange_rate FROM costeo_pagos WHERE operacion_id=:op"), {"op": operation_id}).fetchall()]
-        expenses = [_rowdict(row) for row in conn.execute(text("SELECT id,nombre AS name,monto AS amount,porcentaje AS percentage,base_porcentaje AS percentage_base,moneda AS currency,tipo_cambio AS exchange_rate,alcance AS scope,incorporable AS capitalizable FROM costeo_gastos WHERE operacion_id=:op"), {"op": operation_id}).fetchall()]
+        expenses = [_rowdict(row) for row in conn.execute(text("SELECT id,nombre AS name,categoria AS category,monto AS amount,porcentaje AS percentage,base_porcentaje AS percentage_base,moneda AS currency,tipo_cambio AS exchange_rate,alcance AS scope,incorporable AS capitalizable FROM costeo_gastos WHERE operacion_id=:op"), {"op": operation_id}).fetchall()]
+        operation = conn.execute(text("SELECT * FROM costeo_operaciones WHERE id=:op"), {"op": operation_id}).fetchone()
+        documents = conn.execute(text("SELECT id,tipo,nombre_original,cargado_en FROM costeo_documentos WHERE operacion_id=:op ORDER BY cargado_en"), {"op": operation_id}).fetchall()
+        last_costs = conn.execute(text("""
+            SELECT DISTINCT ON (r.sku) r.sku,r.costo_unitario_clp
+            FROM costeo_resultados r JOIN costeo_versiones v ON v.id=r.version_id
+            WHERE v.estado='DEFINITIVO' AND v.operacion_id<>:op
+            ORDER BY r.sku,v.creado_en DESC
+        """), {"op": operation_id}).fetchall()
     persisted = [_rowdict(row) for row in rows]
     calculation_lines = prepare_calculation_lines(
         [row for row in persisted if row["tipo_fuente"] == "PL"],
@@ -510,10 +545,34 @@ def _calculation_data(operation_id: str, explicit_rate: Decimal | None = None) -
         if issue.get("source_row"): context.append(f"fila {issue['source_row']}")
         if issue.get("document"): context.append(f"documento {issue['document']}")
         raise HTTPException(409, f"{', '.join(context)}: {issue['message']}. Vuelve a Cruce para corregirla.")
-    rate = explicit_rate or weighted_exchange_rate(payments)
+    invoice_lines = [normalize_costing_line(row) for row in persisted if row["tipo_fuente"] == "INVOICE"]
+    invoice_total = sum(((line.get("total_value") or Decimal("0")) or
+                         (line.get("unit_price") or Decimal("0")) * (line.get("quantity") or Decimal("0"))
+                         for line in invoice_lines), Decimal("0"))
+    payment_summary = payment_reconciliation(invoice_total, payments)
+    rate = explicit_rate or payment_summary["effective_exchange_rate"]
     if not rate:
         raise HTTPException(409, "Falta un tipo de cambio efectivo o estimado")
-    return calculate_costs(calculation_lines, expenses, rate)
+    calculation = calculate_costs(calculation_lines, expenses, rate)
+    previous = {row.sku: Decimal(str(row.costo_unitario_clp)) for row in last_costs}
+    for result in calculation["results"]:
+        last = previous.get(result["sku"])
+        result["last_definitive_unit_cost_clp"] = last
+        result["cost_variation_clp"] = result["final_unit_cost_clp"] - last if last is not None else None
+        result["cost_variation_percentage"] = (result["final_unit_cost_clp"] - last) / last * Decimal("100") if last else None
+    calculation.update({
+        "operation": _rowdict(operation) if operation else {},
+        "documents": [_rowdict(row) for row in documents],
+        "payment_summary": payment_summary,
+        "invoice_total_usd": invoice_total,
+        "iva_total_clp": sum((item["total_clp"] for key, item in calculation["expenses"].items()
+                              if "iva" in str(item.get("name") or key).lower()), Decimal("0")),
+        "total_units": sum((row["quantity"] for row in calculation["results"]), Decimal("0")),
+        "total_boxes": sum((row["boxes"] for row in calculation["results"]), Decimal("0")),
+        "total_volume": sum((row["volume_total"] for row in calculation["results"]), Decimal("0")),
+        "reconciliation_status": "CONCILIADO" if payment_summary["is_balanced"] and abs(calculation["pending_allocation_clp"]) <= Decimal("0.01") else "PENDIENTE_CONCILIACION",
+    })
+    return calculation
 
 
 @router.post("/operations/{operation_id}/calculate")
@@ -536,6 +595,13 @@ def close_operation(operation_id: str, body: CloseInput, payload: dict = Depends
         if not operation or operation.estado not in {"BORRADOR", "ESTIMADO"}:
             raise HTTPException(409, "La operación no admite cierre")
         if target == "DEFINITIVO":
+            if not calculation["payment_summary"]["is_balanced"]:
+                summary = calculation["payment_summary"]
+                difference_label = "Saldo pendiente" if summary["pending_usd"] > 0 else "Exceso pendiente de conciliación"
+                difference = summary["pending_usd"] or summary["excess_usd"]
+                raise HTTPException(409, f"Total Invoice: USD {_format_decimal_cl(summary['invoice_total_usd'])}. Pagos registrados: USD {_format_decimal_cl(summary['paid_total_usd'])}. {difference_label}: USD {_format_decimal_cl(difference)}. Revisa la asignación de pagos antes de cerrar el costeo.")
+            if abs(Decimal(str(calculation["pending_allocation_clp"]))) > Decimal("0.01"):
+                raise HTTPException(409, "Existen gastos incorporables pendientes de asignación")
             blocking = conn.execute(text("SELECT COUNT(*) FROM costeo_discrepancias WHERE operacion_id=:op AND bloqueante AND NOT resuelta"), {"op": operation_id}).scalar()
             if blocking:
                 raise HTTPException(409, f"Existen {blocking} discrepancias bloqueantes sin resolver")
@@ -545,7 +611,7 @@ def close_operation(operation_id: str, body: CloseInput, payload: dict = Depends
             invoice_total = _invoice_total(conn, operation_id)
             paid_total = Decimal(str(conn.execute(text("SELECT COALESCE(SUM(monto_usd),0) FROM costeo_pagos WHERE operacion_id=:op"), {"op": operation_id}).scalar() or 0))
             if invoice_total <= 0 or abs(invoice_total - paid_total) > Decimal("0.01"):
-                raise HTTPException(409, f"Los pagos USD ({paid_total}) no concilian con el Invoice ({invoice_total})")
+                raise HTTPException(409, f"Total Invoice: USD {_format_decimal_cl(invoice_total)}. Pagos registrados: USD {_format_decimal_cl(paid_total)}. Revisa la asignación de pagos antes de cerrar el costeo.")
         version_number = int(operation.version_actual or 0) + 1
         version_id = _id("ver")
         snapshot = {"operation": _rowdict(operation), "calculation": calculation}
@@ -616,26 +682,69 @@ def rectify_operation(operation_id: str, body: CloseInput, payload: dict = Depen
     return {"ok": True, "estado": "RECTIFICADO", "requiere_ajuste_historico_explicito": bool(consumed)}
 
 
-@router.get("/operations/{operation_id}/export.xlsx")
-def export_operation(operation_id: str, _: dict = Depends(require_authenticated)):
-    calculation = _calculation_data(operation_id)
-    details = get_operation(operation_id, {})
+def _build_operation_workbook(calculation: dict, details: dict) -> Workbook:
     wb = Workbook()
     ws = wb.active
     ws.title = "Resumen"
     operation = details["operation"]
-    ws.append(["Operación", operation["id"]]); ws.append(["Proveedor", operation["proveedor"]]); ws.append(["Estado", operation["estado"]]); ws.append(["Tipo de cambio efectivo", calculation["exchange_rate"]])
-    for title, rows in (("Pagos", details["payments"]), ("Gastos", details["expenses"]), ("Discrepancias", details["discrepancies"])):
-        sheet = wb.create_sheet(title)
-        if rows:
-            headers = list(rows[0].keys()); sheet.append(headers)
-            for row in rows: sheet.append([_json(row[h]) if isinstance(row[h], (dict, list)) else row[h] for h in headers])
+    summary_rows = [
+        ("Operación", operation["id"]), ("Proveedor", operation["proveedor"] or "No informado"),
+        ("PI / referencia", ", ".join(operation.get("pi_referencias") or []) or operation.get("referencia")),
+        ("Estado", operation["estado"]), ("Estado de conciliación", calculation["reconciliation_status"]),
+        ("Fecha de operación", operation["creado_en"]), ("Valor de adquisición (USD)", calculation["invoice_total_usd"]),
+        ("Tipo de cambio efectivo (CLP/USD)", calculation["exchange_rate"]),
+        ("Valor de adquisición (CLP)", calculation["base_total_clp"]),
+        ("Gastos incorporables (CLP)", calculation["incorporable_input_clp"]),
+        ("Gastos no incorporables (CLP)", calculation["non_incorporable_total_clp"]),
+        ("Costo final de importación (CLP)", calculation["total_cost_clp"]),
+        ("Desembolso total (CLP)", calculation["total_disbursement_clp"]),
+        ("Unidades", calculation["total_units"]), ("Cajas", calculation["total_boxes"]),
+        ("Volumen total (m³)", calculation["total_volume"]),
+        ("Diferencia de conciliación (CLP)", calculation["reconciliation_difference_clp"]),
+    ]
+    ws.append(["Resumen financiero de la importación", None])
+    for label, value in summary_rows: ws.append([label, value])
+    payments_sheet = wb.create_sheet("Pagos")
+    payments_sheet.append(["Fecha", "Participación (%)", "Monto asignado (USD)", "Tipo de cambio (CLP/USD)", "Equivalente (CLP)", "Estimado", "Observaciones", "Documento de respaldo"])
+    for row in details["payments"]:
+        payments_sheet.append([row.get("fecha"), row.get("porcentaje"), row.get("monto_usd"), row.get("tipo_cambio"), row.get("monto_clp"), row.get("es_estimacion"), row.get("observaciones"), row.get("documento_id")])
+    expenses_sheet = wb.create_sheet("Gastos")
+    expenses_sheet.append(["Concepto", "Categoría", "Monto fijo", "Porcentaje (%)", "Base del porcentaje", "Moneda", "Tipo de cambio (CLP/USD)", "Alcance", "Incorporable", "Equivalente (CLP)", "Observaciones", "Documento de respaldo"])
+    expense_calculation = calculation["expenses"]
+    for row in details["expenses"]:
+        item = expense_calculation.get(row["id"], {})
+        expenses_sheet.append([row.get("nombre"), row.get("categoria"), row.get("monto"), row.get("porcentaje"), row.get("base_porcentaje"), row.get("moneda"), row.get("tipo_cambio"), _json(row.get("alcance") or {}), row.get("incorporable"), item.get("total_clp"), row.get("observaciones"), row.get("documento_id")])
+    discrepancy_sheet = wb.create_sheet("Discrepancias")
+    discrepancy_sheet.append(["SKU", "Tipo", "Bloqueante", "Resuelta", "Detalle"])
+    for row in details["discrepancies"]: discrepancy_sheet.append([row.get("sku"), row.get("tipo"), row.get("bloqueante"), row.get("resuelta"), _json(row.get("detalle") or {})])
     result_sheet = wb.create_sheet("Costos por SKU")
-    expense_names = [key for key, item in calculation["expenses"].items() if item["capitalizable"]]
-    headers = ["SKU", "Cantidad", "Cajas", "Volumen m3", "Participación volumen", "Costo base CLP"] + expense_names + ["Gastos CLP", "Costo unitario final CLP", "Costo total CLP"]
+    expense_entries = [(key, item) for key, item in calculation["expenses"].items() if item["capitalizable"]]
+    headers = ["Código interno", "SKU", "Descripción", "Cantidad (un)", "Cajas", "Volumen total (m³)", "Volumen unitario (m³/un)", "Participación volumétrica (%)", "Precio original (USD/un)", "Adquisición total (USD)", "Tipo de cambio (CLP/USD)", "Costo base (CLP/un)", "Costo base total (CLP)"] + [f"{item['name']} asignado (CLP)" for _, item in expense_entries] + ["Gastos (CLP/un)", "Gastos por SKU (CLP)", "Costo final (CLP/un)", "Costo final por SKU (CLP)", "Último costo definitivo (CLP/un)", "Variación (CLP/un)", "Variación (%)"]
     result_sheet.append(headers)
     for result in calculation["results"]:
-        result_sheet.append([result["sku"], result["quantity"], result["boxes"], result["volume_total"], result["volume_share"], result["base_total_clp"], *[result["expense_allocations"].get(key, 0) for key in expense_names], result["expenses_total_clp"], result["final_unit_cost_clp"], result["final_total_clp"]])
+        result_sheet.append([result.get("internal_code"), result["sku"], result.get("description"), result["quantity"], result["boxes"], result["volume_total"], result["volume_unit"], result["volume_share"], result["unit_price_original_usd"], result["total_value_usd"], calculation["exchange_rate"], result["base_unit_cost_clp"], result["base_total_clp"], *[result["expense_allocations"].get(key, 0) for key, _ in expense_entries], result["expenses_unit_clp"], result["expenses_total_clp"], result["final_unit_cost_clp"], result["final_total_clp"], result.get("last_definitive_unit_cost_clp"), result.get("cost_variation_clp"), (result.get("cost_variation_percentage") / Decimal("100") if result.get("cost_variation_percentage") is not None else None)])
+    for sheet in wb.worksheets:
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+        for cell in sheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="365D13")
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for column in range(1, sheet.max_column + 1):
+            values = [str(sheet.cell(row, column).value or "") for row in range(1, min(sheet.max_row, 100) + 1)]
+            sheet.column_dimensions[get_column_letter(column)].width = min(max(max(map(len, values), default=8) + 2, 12), 36)
+    for row in range(2, result_sheet.max_row + 1):
+        result_sheet.cell(row, 8).number_format = "0.0000%"
+        result_sheet.cell(row, result_sheet.max_column).number_format = "0.00%"
+    ws.freeze_panes = None; ws.auto_filter.ref = None; ws.column_dimensions["A"].width = 38; ws.column_dimensions["B"].width = 28
+    return wb
+
+
+@router.get("/operations/{operation_id}/export.xlsx")
+def export_operation(operation_id: str, _: dict = Depends(require_authenticated)):
+    calculation = _calculation_data(operation_id)
+    details = get_operation(operation_id, {})
+    wb = _build_operation_workbook(calculation, details)
     stream = io.BytesIO(); wb.save(stream); stream.seek(0)
     return StreamingResponse(stream, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="costeo-{operation_id}.xlsx"'})
 
@@ -723,4 +832,54 @@ def create_expense_catalog(body: CatalogInput, payload: dict = Depends(require_p
         """), {"id": catalog_id, "name": body.nombre, "category": body.categoria, "active": body.activo, "config": _json(body.configuracion), "user": user})
         _audit(conn, "CATALOGO_GASTO", catalog_id, "CREAR", user, body.model_dump())
     return {"id": catalog_id}
+
+
+@router.patch("/expense-catalog/{catalog_id}")
+def update_expense_catalog(catalog_id: str, body: CatalogInput, payload: dict = Depends(require_permission("can_manage_costeo"))):
+    user = payload.get("sub", "")
+    with engine.begin() as conn:
+        row = conn.execute(text("""
+            UPDATE costeo_gasto_catalogo
+            SET nombre=:name,categoria=:category,activo=:active,configuracion=CAST(:config AS JSONB),actualizado_en=NOW()
+            WHERE id=:id RETURNING id
+        """), {"id": catalog_id, "name": body.nombre.strip(), "category": body.categoria, "active": body.activo, "config": _json(body.configuracion)}).fetchone()
+        if not row:
+            raise HTTPException(404, "Concepto de gasto no encontrado")
+        _audit(conn, "CATALOGO_GASTO", catalog_id, "ACTUALIZAR", user, body.model_dump())
+    return {"id": catalog_id}
+
+
+@router.get("/expense-templates")
+def list_expense_templates(include_inactive: bool = False, _: dict = Depends(require_authenticated)):
+    where = "" if include_inactive else "WHERE activo"
+    with engine.connect() as conn:
+        rows = conn.execute(text(f"SELECT * FROM costeo_gasto_plantillas {where} ORDER BY nombre")).fetchall()
+    return [_rowdict(row) for row in rows]
+
+
+@router.post("/expense-templates")
+def create_expense_template(body: ExpenseTemplateInput, payload: dict = Depends(require_permission("can_manage_costeo"))):
+    template_id, user = _id("expense_template"), payload.get("sub", "")
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO costeo_gasto_plantillas(id,nombre,descripcion,items,activo,creado_por)
+            VALUES (:id,:name,:description,CAST(:items AS JSONB),:active,:user)
+        """), {"id": template_id, "name": body.nombre.strip(), "description": body.descripcion, "items": _json(body.items), "active": body.activo, "user": user})
+        _audit(conn, "PLANTILLA_GASTO", template_id, "CREAR", user, body.model_dump())
+    return {"id": template_id}
+
+
+@router.patch("/expense-templates/{template_id}")
+def update_expense_template(template_id: str, body: ExpenseTemplateInput, payload: dict = Depends(require_permission("can_manage_costeo"))):
+    user = payload.get("sub", "")
+    with engine.begin() as conn:
+        row = conn.execute(text("""
+            UPDATE costeo_gasto_plantillas
+            SET nombre=:name,descripcion=:description,items=CAST(:items AS JSONB),activo=:active,actualizado_en=NOW()
+            WHERE id=:id RETURNING id
+        """), {"id": template_id, "name": body.nombre.strip(), "description": body.descripcion, "items": _json(body.items), "active": body.activo}).fetchone()
+        if not row:
+            raise HTTPException(404, "Plantilla de gastos no encontrada")
+        _audit(conn, "PLANTILLA_GASTO", template_id, "ACTUALIZAR", user, body.model_dump())
+    return {"id": template_id}
 

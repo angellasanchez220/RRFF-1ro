@@ -151,6 +151,30 @@ export async function saveCosteoExpenses(id, rows) {
   return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}/expenses`, { method: 'PUT', headers: authHeaders(), body: JSON.stringify(rows) }), 'No fue posible guardar los gastos');
 }
 
+export async function fetchExpenseCatalog(includeInactive = false) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/expense-catalog?include_inactive=${includeInactive}`, { headers: authHeaders() }), 'No fue posible cargar el catálogo de gastos');
+}
+
+export async function createExpenseCatalogItem(body) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/expense-catalog`, { method: 'POST', headers: authHeaders(), body: JSON.stringify(body) }), 'No fue posible crear el concepto');
+}
+
+export async function updateExpenseCatalogItem(id, body) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/expense-catalog/${id}`, { method: 'PATCH', headers: authHeaders(), body: JSON.stringify(body) }), 'No fue posible actualizar el concepto');
+}
+
+export async function fetchExpenseTemplates(includeInactive = false) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/expense-templates?include_inactive=${includeInactive}`, { headers: authHeaders() }), 'No fue posible cargar las plantillas de gastos');
+}
+
+export async function createExpenseTemplate(body) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/expense-templates`, { method: 'POST', headers: authHeaders(), body: JSON.stringify(body) }), 'No fue posible crear la plantilla');
+}
+
+export async function updateExpenseTemplate(id, body) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/expense-templates/${id}`, { method: 'PATCH', headers: authHeaders(), body: JSON.stringify(body) }), 'No fue posible actualizar la plantilla');
+}
+
 export async function calculateCosteo(id, exchangeRate = null) {
   return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}/calculate`, { method: 'POST', headers: authHeaders(), body: JSON.stringify({ exchange_rate: exchangeRate }) }), 'No fue posible calcular el costeo');
 }

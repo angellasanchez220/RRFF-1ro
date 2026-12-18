@@ -14,6 +14,7 @@ from api.services.costing_engine import (
     normalize_costing_line,
     normalize_line_correction,
     optional_decimal,
+    payment_reconciliation,
     prepare_calculation_lines,
     reconcile_documents,
     select_block,
@@ -28,6 +29,20 @@ def test_weighted_exchange_rate_uses_effective_clp_paid():
         {"amount_usd": 200, "exchange_rate": 960},
     ]
     assert weighted_exchange_rate(payments) == Decimal("935.50000000")
+
+
+def test_payment_reconciliation_uses_invoice_total_and_weighted_exchange_rate():
+    summary = payment_reconciliation(Decimal("79340.30"), [
+        {"monto_usd": Decimal("39670.15"), "porcentaje": 50, "tipo_cambio": 980},
+        {"monto_usd": Decimal("39670.15"), "porcentaje": 50, "tipo_cambio": 992},
+    ])
+    assert summary["paid_total_usd"] == Decimal("79340.30")
+    assert summary["paid_percentage"] == Decimal("100")
+    assert summary["effective_exchange_rate"] == Decimal("986")
+    assert summary["paid_total_clp"] == Decimal("78229535.80")
+    assert summary["pending_usd"] == 0
+    assert summary["excess_usd"] == 0
+    assert summary["is_balanced"] is True
 
 
 def test_mandatory_volumetric_example_allocates_exactly_one_hundred_percent():
@@ -87,6 +102,20 @@ def test_percentage_and_foreign_currency_expenses():
         900,
     )
     assert result["allocated_total_clp"] == Decimal("10500.00")
+    assert result["incorporable_input_clp"] == Decimal("10500.0")
+    assert result["pending_allocation_clp"] == Decimal("0.00")
+    assert result["reconciliation_difference_clp"] == Decimal("0.00")
+
+
+def test_non_incorporable_expense_changes_disbursement_not_product_cost():
+    result = calculate_costs(
+        [{"id": "a", "sku": "A", "quantity": 10, "volume_total": 1, "total_value": 100}],
+        [{"id": "tax", "name": "IVA", "amount": 19000, "currency": "CLP", "capitalizable": False}],
+        900,
+    )
+    assert result["total_cost_clp"] == Decimal("90000.00000000")
+    assert result["non_incorporable_total_clp"] == Decimal("19000")
+    assert result["total_disbursement_clp"] == Decimal("109000.00000000")
 
 
 def test_repeated_sku_is_consolidated_without_dropping_lines():
@@ -159,6 +188,21 @@ def test_importer_evaluates_simple_formulas_without_cached_results():
     assert block["lines"][0]["volume_per_box"] == Decimal("0.5")
     assert block["lines"][0]["volume_total"] == Decimal("1.0")
     assert block["lines"][0]["source_cells"]["volume_total"]["value_source"] == "calculated_formula"
+
+
+def test_importer_recovers_supplier_pi_invoice_and_date_when_present():
+    wb = Workbook(); ws = wb.active
+    ws.append(["Supplier", "Proveedor de prueba"])
+    ws.append(["PI No.", "19CL09053B", "Invoice No.", "INV-9053"])
+    ws.append(["Date", "2026-12-17"])
+    ws.append(["Item no.", "Description", "Description", "Qty", "UNIT", "CTN", None, "Volume"])
+    ws.append(["T1001", "English", "Producto", 1100, "PCS", 50, Decimal("0.0242535"), Decimal("1.212675")])
+    output = io.BytesIO(); wb.save(output)
+    inspection = inspect_workbook(output.getvalue(), "documento.xlsx", "PL")
+    assert inspection["metadata"]["supplier"] == "Proveedor de prueba"
+    assert inspection["metadata"]["pi"] == "19CL09053B"
+    assert inspection["metadata"]["invoice"] == "INV-9053"
+    assert inspection["metadata"]["document_date"] == "2026-12-17"
 
 
 def test_invalid_document_line_is_retained_and_identified_for_review():

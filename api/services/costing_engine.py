@@ -322,6 +322,35 @@ def _find_header_rows(sheet) -> list[tuple[int, dict[str, int]]]:
     return found
 
 
+def _extract_document_metadata(workbook) -> dict:
+    labels = {
+        "supplier": ("supplier", "proveedor", "vendor"),
+        "pi": ("pi no", "pi number", "proforma invoice", "n pi"),
+        "invoice": ("invoice no", "invoice number", "factura no", "n invoice"),
+        "document_date": ("date", "fecha"),
+    }
+    metadata = {}
+    for sheet in workbook.worksheets:
+        for row in range(1, min(sheet.max_row, 35) + 1):
+            for col in range(1, min(sheet.max_column, 20) + 1):
+                raw = sheet.cell(row, col).value
+                normalized = normalize_header(raw)
+                if not normalized:
+                    continue
+                for field, aliases in labels.items():
+                    if field in metadata or not any(normalized == alias or normalized.startswith(alias + " ") for alias in aliases):
+                        continue
+                    candidate = None
+                    for next_col in range(col + 1, min(col + 4, sheet.max_column + 1)):
+                        value = sheet.cell(row, next_col).value
+                        if value not in (None, ""):
+                            candidate = value
+                            break
+                    if candidate not in (None, ""):
+                        metadata[field] = str(candidate).strip()
+    return metadata
+
+
 def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
     """Detecta bloques comerciales sin sumar bloques detalle y consolidado."""
     formula_wb = load_workbook(io.BytesIO(content), data_only=False, read_only=False)
@@ -406,7 +435,8 @@ def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
                     "lines": lines,
                 })
         sheets.append({"name": formula_sheet.title, "blocks": blocks})
-    return {"filename": filename, "document_type": document_type.upper(), "sheets": sheets}
+    return {"filename": filename, "document_type": document_type.upper(),
+            "metadata": _extract_document_metadata(value_wb), "sheets": sheets}
 
 
 def select_block(inspection: dict, block_id: str | None = None) -> dict:
@@ -438,6 +468,31 @@ def weighted_exchange_rate(payments: Iterable[dict]) -> Decimal | None:
         usd += amount_usd
         clp += amount_clp
     return (clp / usd).quantize(CALC) if usd > 0 else None
+
+
+def payment_reconciliation(invoice_total: Any, payments: Iterable[dict]) -> dict:
+    """Resume pagos sin redondear el promedio ponderado ni ocultar diferencias."""
+    invoice = decimal(invoice_total)
+    normalized = list(payments)
+    paid_usd = sum((decimal(row.get("amount_usd", row.get("monto_usd"))) for row in normalized), ZERO)
+    paid_clp = ZERO
+    for row in normalized:
+        usd = decimal(row.get("amount_usd", row.get("monto_usd")))
+        clp = decimal(row.get("amount_clp", row.get("monto_clp")))
+        rate = decimal(row.get("exchange_rate", row.get("tipo_cambio")))
+        paid_clp += clp if clp > 0 else usd * rate
+    difference = invoice - paid_usd
+    effective_rate = paid_clp / paid_usd if paid_usd > 0 else None
+    return {
+        "invoice_total_usd": invoice,
+        "paid_total_usd": paid_usd,
+        "paid_percentage": paid_usd / invoice * Decimal("100") if invoice > 0 else None,
+        "pending_usd": max(difference, ZERO),
+        "excess_usd": max(-difference, ZERO),
+        "paid_total_clp": paid_clp,
+        "effective_exchange_rate": effective_rate,
+        "is_balanced": invoice > 0 and abs(difference) <= Decimal("0.01"),
+    }
 
 
 def reconcile_documents(pl_lines: list[dict], invoice_lines: list[dict]) -> list[dict]:
@@ -581,7 +636,10 @@ def calculate_costs(lines: list[dict], expenses: list[dict], exchange_rate: Any)
         allocated_total = sum(allocation.values(), ZERO)
         expense_totals[expense_id] = {"name": expense.get("name"), "total_clp": total_clp.quantize(MONEY), "allocated_clp": allocated_total, "capitalizable": True}
 
-    by_sku = defaultdict(lambda: {"quantity": ZERO, "boxes": ZERO, "volume_total": ZERO, "base_total_clp": ZERO, "expenses_total_clp": ZERO, "expense_allocations": defaultdict(Decimal)})
+    by_sku = defaultdict(lambda: {"quantity": ZERO, "boxes": ZERO, "volume_total": ZERO,
+                                  "total_value_usd": ZERO, "base_total_clp": ZERO,
+                                  "expenses_total_clp": ZERO, "expense_allocations": defaultdict(Decimal),
+                                  "internal_code": None, "description": None})
     total_volume = sum((line["volume_total"] for line in normalized), ZERO)
     for line in normalized:
         line_expenses = sum(line["expense_allocations"].values(), ZERO)
@@ -591,6 +649,9 @@ def calculate_costs(lines: list[dict], expenses: list[dict], exchange_rate: Any)
         bucket = by_sku[str(line.get("sku"))]
         for key in ("quantity", "boxes", "volume_total", "base_total_clp"):
             bucket[key] += decimal(line.get(key))
+        bucket["total_value_usd"] += decimal(line.get("total_value"))
+        bucket["internal_code"] = bucket["internal_code"] or line.get("codigo_femaco")
+        bucket["description"] = bucket["description"] or line.get("description") or line.get("descripcion_es")
         bucket["expenses_total_clp"] += line_expenses
         for expense_id, amount in line["expense_allocations"].items():
             bucket["expense_allocations"][expense_id] += amount
@@ -602,6 +663,8 @@ def calculate_costs(lines: list[dict], expenses: list[dict], exchange_rate: Any)
             **{k: v for k, v in bucket.items() if k != "expense_allocations"},
             "expense_allocations": dict(bucket["expense_allocations"]),
             "volume_share": bucket["volume_total"] / total_volume if total_volume else ZERO,
+            "volume_unit": bucket["volume_total"] / bucket["quantity"],
+            "unit_price_original_usd": bucket["total_value_usd"] / bucket["quantity"],
             "base_unit_cost_clp": bucket["base_total_clp"] / bucket["quantity"],
             "expenses_unit_clp": bucket["expenses_total_clp"] / bucket["quantity"],
             "final_total_clp": total,
@@ -609,9 +672,16 @@ def calculate_costs(lines: list[dict], expenses: list[dict], exchange_rate: Any)
         })
     base_total = sum((line["base_total_clp"] for line in normalized), ZERO)
     expenses_total = sum((x["allocated_clp"] for x in expense_totals.values()), ZERO)
+    incorporable_input = sum((x["total_clp"] for x in expense_totals.values() if x["capitalizable"]), ZERO)
+    non_incorporable = sum((x["total_clp"] for x in expense_totals.values() if not x["capitalizable"]), ZERO)
     return {"exchange_rate": rate, "lines": normalized, "expenses": expense_totals, "results": results,
             "base_total_clp": base_total, "allocated_total_clp": expenses_total,
-            "total_cost_clp": base_total + expenses_total}
+            "incorporable_input_clp": incorporable_input,
+            "non_incorporable_total_clp": non_incorporable,
+            "pending_allocation_clp": incorporable_input - expenses_total,
+            "total_cost_clp": base_total + expenses_total,
+            "total_disbursement_clp": base_total + incorporable_input + non_incorporable,
+            "reconciliation_difference_clp": base_total + incorporable_input - (base_total + expenses_total)}
 
 
 @dataclass(frozen=True)

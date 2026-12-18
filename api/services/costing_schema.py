@@ -162,6 +162,18 @@ def costing_schema_migrations() -> list[str]:
         """,
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_costeo_gasto_catalogo_nombre ON costeo_gasto_catalogo(LOWER(nombre)) WHERE activo=TRUE",
         """
+        CREATE TABLE IF NOT EXISTS costeo_gasto_plantillas (
+            id TEXT PRIMARY KEY,
+            nombre TEXT NOT NULL UNIQUE,
+            descripcion TEXT,
+            items JSONB NOT NULL DEFAULT '[]'::jsonb,
+            activo BOOLEAN NOT NULL DEFAULT TRUE,
+            creado_por TEXT,
+            creado_en TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            actualizado_en TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS costeo_gastos (
             id TEXT PRIMARY KEY,
             operacion_id TEXT NOT NULL REFERENCES costeo_operaciones(id) ON DELETE CASCADE,
