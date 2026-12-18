@@ -495,6 +495,55 @@ def payment_reconciliation(invoice_total: Any, payments: Iterable[dict]) -> dict
     }
 
 
+def inventory_valuation(stock: Any, lot_quantity: Any, lot_value: Any,
+                        last_definitive_cost: Any, sale_unit_price: Any) -> dict:
+    """Valoriza el stock vigente sin presentar como cero los costos desconocidos.
+
+    Los lotes conservan prioridad. El último costeo definitivo sólo completa la
+    porción del stock actual que todavía no tiene lote valorizado.
+    """
+    stock_qty = max(decimal(stock), ZERO)
+    valued_lot_qty = max(decimal(lot_quantity), ZERO)
+    valued_lot_total = max(decimal(lot_value), ZERO)
+    last_cost = decimal(last_definitive_cost) if last_definitive_cost is not None else None
+    sale_price = decimal(sale_unit_price) if sale_unit_price is not None else None
+    pending_after_lots = max(stock_qty - valued_lot_qty, ZERO)
+    fallback_qty = pending_after_lots if last_cost is not None and last_cost > 0 else ZERO
+    valued_qty = min(valued_lot_qty, stock_qty) + fallback_qty
+    cost_value = valued_lot_total + fallback_qty * last_cost if valued_qty > 0 else (ZERO if stock_qty == 0 else None)
+    pending_cost_qty = max(stock_qty - valued_qty, ZERO)
+    current_cost = cost_value / valued_qty if cost_value is not None and valued_qty > 0 else None
+    sale_value = stock_qty * sale_price if sale_price is not None and sale_price > 0 else None
+    fully_valued = stock_qty == 0 or pending_cost_qty == 0
+    margin_value = sale_value - cost_value if sale_value is not None and cost_value is not None and fully_valued else None
+    margin_pct = margin_value / sale_value * Decimal("100") if margin_value is not None and sale_value > 0 else None
+    if stock_qty == 0:
+        status = "SIN_INVENTARIO"
+    elif pending_cost_qty > 0:
+        status = "PARCIAL" if valued_qty > 0 else "SIN_COSTO"
+    else:
+        status = "COMPLETO"
+    if valued_lot_qty > 0 and fallback_qty > 0:
+        source = "LOTES_Y_ULTIMO_COSTO"
+    elif valued_lot_qty > 0:
+        source = "LOTES"
+    elif fallback_qty > 0:
+        source = "ULTIMO_COSTO_DEFINITIVO"
+    else:
+        source = "NO_DISPONIBLE"
+    return {
+        "cantidad_valorizada": valued_qty,
+        "cantidad_pendiente_valorizar": pending_cost_qty,
+        "valor_inventario_costo": cost_value,
+        "valor_inventario_venta": sale_value,
+        "costo_vigente": current_cost,
+        "margen_potencial_clp": margin_value,
+        "margen_potencial_pct": margin_pct,
+        "estado_valorizacion": status,
+        "fuente_costo": source,
+    }
+
+
 def reconcile_documents(pl_lines: list[dict], invoice_lines: list[dict]) -> list[dict]:
     """Compara agregados por SKU sin joins many-to-many."""
     def aggregate(lines):

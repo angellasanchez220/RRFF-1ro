@@ -24,6 +24,7 @@ from api.db import engine
 from api.routes.auth import require_authenticated, require_permission
 from api.services.costing_engine import (
     calculate_costs,
+    inventory_valuation,
     inspect_workbook,
     line_validation_issues,
     normalize_costing_line,
@@ -201,12 +202,23 @@ def summary(_: dict = Depends(require_authenticated)):
                    COALESCE(SUM((SELECT COUNT(*) FROM costeo_discrepancias d WHERE d.operacion_id=o.id AND d.bloqueante AND NOT d.resuelta)),0) AS discrepancias
             FROM costeo_operaciones o
         """)).one()
-        inventory = conn.execute(text("""
-            SELECT COUNT(DISTINCT sku) FILTER (WHERE cantidad_remanente>0) AS sku_valorizados,
-                   COALESCE(SUM(valor_remanente_clp) FILTER (WHERE cantidad_remanente>0),0) AS valor_inventario
-            FROM inventario_lotes_valorizados
-        """)).one()
-    return {**_rowdict(op), **_rowdict(inventory)}
+        inventory_rows = _inventory_valuation_rows(conn)
+    valued = [row for row in inventory_rows if Decimal(str(row["cantidad_valorizada"] or 0)) > 0]
+    cost_values = [Decimal(str(row["valor_inventario_costo"])) for row in inventory_rows if row["valor_inventario_costo"] is not None]
+    sale_values = [Decimal(str(row["valor_inventario_venta"])) for row in inventory_rows if row["valor_inventario_venta"] is not None]
+    pending = sum((Decimal(str(row["cantidad_pendiente_valorizar"] or 0)) for row in inventory_rows), Decimal("0"))
+    missing_sale = sum(1 for row in inventory_rows if Decimal(str(row["cantidad_inventario"] or 0)) > 0 and row["precio_venta_unitario"] is None)
+    result = _rowdict(op)
+    result.update({
+        "sku_valorizados": len(valued),
+        "valor_inventario": sum(cost_values, Decimal("0")),
+        "valor_inventario_costo": sum(cost_values, Decimal("0")),
+        "valor_inventario_venta": sum(sale_values, Decimal("0")),
+        "margen_potencial_clp": sum(sale_values, Decimal("0")) - sum(cost_values, Decimal("0")) if not pending and not missing_sale else None,
+        "unidades_pendientes_valorizar": pending,
+        "sku_sin_precio_venta": missing_sale,
+    })
+    return result
 
 
 @router.post("/preview")
@@ -744,23 +756,33 @@ def export_operation(operation_id: str, _: dict = Depends(require_authenticated)
 
 @router.get("/costs")
 def current_costs(q: str | None = None, _: dict = Depends(require_authenticated)):
+    with engine.connect() as conn:
+        return _inventory_valuation_rows(conn, q)
+
+
+def _inventory_valuation_rows(conn, q: str | None = None) -> list[dict]:
     params = {"q": f"%{q}%"} if q else {}
     where = "WHERE (p.sku ILIKE :q OR p.codigo_femaco ILIKE :q OR p.nombre_producto ILIKE :q)" if q else ""
-    with engine.connect() as conn:
-        rows = conn.execute(text(f"""
+    rows = conn.execute(text(f"""
             SELECT p.sku,p.codigo_femaco,p.nombre_producto,COALESCE(p.stock_act,0) AS cantidad_inventario,
-                   COALESCE(SUM(l.cantidad_remanente),0) AS cantidad_valorizada,
-                   GREATEST(COALESCE(p.stock_act,0)-COALESCE(SUM(l.cantidad_remanente),0),0) AS cantidad_pendiente_valorizar,
-                   COALESCE(SUM(l.valor_remanente_clp),0) AS valor_inventario,
-                   CASE WHEN SUM(l.cantidad_remanente)>0 THEN SUM(l.valor_remanente_clp)/SUM(l.cantidad_remanente) END AS costo_vigente,
+                   p.precio_venta_unitario,p.precio_venta_casepack,
+                   COALESCE(SUM(l.cantidad_remanente),0) AS cantidad_lotes,
+                   COALESCE(SUM(l.valor_remanente_clp),0) AS valor_lotes,
                    COUNT(l.id) FILTER (WHERE l.cantidad_remanente>0) AS lotes_activos,MAX(l.creado_en) AS actualizado_en,
-                   CASE WHEN COALESCE(p.stock_act,0)>COALESCE(SUM(l.cantidad_remanente),0) THEN 'PARCIAL'
-                        WHEN COALESCE(p.stock_act,0)=0 THEN 'SIN_INVENTARIO' ELSE 'COMPLETO' END AS estado_valorizacion,
-                   (SELECT r.costo_unitario_clp FROM costeo_resultados r JOIN costeo_versiones v ON v.id=r.version_id WHERE r.sku=p.sku AND v.estado='DEFINITIVO' ORDER BY v.creado_en DESC LIMIT 1) AS ultimo_costo_compra
-            FROM dim_productos p LEFT JOIN inventario_lotes_valorizados l ON l.sku=p.sku AND l.cantidad_remanente>0
-            {where} GROUP BY p.sku,p.codigo_femaco,p.nombre_producto,p.stock_act ORDER BY p.sku
+                   (SELECT r.costo_unitario_clp FROM costeo_resultados r JOIN costeo_versiones v ON v.id=r.version_id WHERE (r.sku=p.sku OR r.sku=p.codigo_femaco) AND v.estado='DEFINITIVO' ORDER BY v.creado_en DESC LIMIT 1) AS ultimo_costo_compra
+            FROM dim_productos p LEFT JOIN inventario_lotes_valorizados l ON (l.sku=p.sku OR l.sku=p.codigo_femaco) AND l.cantidad_remanente>0
+            {where} GROUP BY p.sku,p.codigo_femaco,p.nombre_producto,p.stock_act,p.precio_venta_unitario,p.precio_venta_casepack ORDER BY p.sku
         """), params).fetchall()
-    return [_rowdict(row) for row in rows]
+    result = []
+    for row in rows:
+        item = _rowdict(row)
+        item.update(inventory_valuation(
+            item["cantidad_inventario"], item["cantidad_lotes"], item["valor_lotes"],
+            item["ultimo_costo_compra"], item["precio_venta_unitario"],
+        ))
+        item["valor_inventario"] = item["valor_inventario_costo"]
+        result.append(item)
+    return result
 
 
 @router.get("/lots")

@@ -9,6 +9,7 @@ os.environ.setdefault("DB_PASS", "test-only")
 from fastapi import HTTPException
 
 from api.routes.costeo import _build_operation_workbook, _validate_definitive_closure
+from api.routes.upload import _columna_maestra, _parsear_numero_maestra
 
 
 def test_costeo_xlsx_identifies_currencies_units_and_dynamic_expenses():
@@ -82,3 +83,16 @@ def test_unallocated_expenses_still_block_definitive_closure():
         assert "gastos incorporables" in exc.detail
     else:
         raise AssertionError("Los gastos sin asignar deben continuar bloqueando el cierre")
+
+
+def test_master_sale_values_are_detected_by_header_and_chilean_format():
+    import pandas as pd
+
+    master = pd.DataFrame({
+        "Costo Neto en Tienda": ["3.500", "1.885"],
+        "Lista de precio por CasePack": ["77.000", "90.480"],
+    })
+
+    assert _columna_maestra(master, ["Costo Neto en Tienda"]).tolist() == [3500.0, 1885.0]
+    assert _columna_maestra(master, ["Lista de precio por CasePack"]).tolist() == [77000.0, 90480.0]
+    assert _parsear_numero_maestra("1.234,50") == 1234.5

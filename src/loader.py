@@ -22,6 +22,7 @@ Dependencias: sqlalchemy, psycopg2-binary, pandas, python-dotenv
 import logging
 import os
 import sys
+import unicodedata
 import uuid
 from pathlib import Path
 
@@ -36,6 +37,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 BASE_DIR  = Path(__file__).resolve().parent.parent
 PROC_DIR  = BASE_DIR / "data" / "processed"
+MANUAL_DIR = BASE_DIR / "data" / "manual_uploads"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Configuración de tablas
@@ -399,6 +401,7 @@ def _upsert_dim_productos(df: pd.DataFrame, engine) -> int:
         "nombre_producto", "codigo_femaco", "categoria", "subcategoria",
         "formato", "estado", "departamento", "familia", "subfamilia",
         "grupo", "conjunto", "gancheras",
+        "precio_venta_unitario", "precio_venta_casepack",
     ]
 
     if "sku" not in df.columns:
@@ -426,12 +429,16 @@ def _upsert_dim_productos(df: pd.DataFrame, engine) -> int:
                 conjunto TEXT,
                 gancheras FLOAT,
                 condicion TEXT,
-                ump FLOAT
+                ump FLOAT,
+                precio_venta_unitario NUMERIC(18,4),
+                precio_venta_casepack NUMERIC(18,4)
             )
         """))
         conn.execute(text("ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS stock_act FLOAT DEFAULT 0"))
         conn.execute(text("ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS condicion TEXT"))
         conn.execute(text("ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS ump FLOAT"))
+        conn.execute(text("ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS precio_venta_unitario NUMERIC(18,4)"))
+        conn.execute(text("ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS precio_venta_casepack NUMERIC(18,4)"))
         # Poner 0 donde stock_act es NULL
         conn.execute(text("UPDATE dim_productos SET stock_act = 0 WHERE stock_act IS NULL"))
 
@@ -467,6 +474,63 @@ def _upsert_dim_productos(df: pd.DataFrame, engine) -> int:
     count = inserted + updated
     log.info("  dim_productos UPSERT: %d insertados, %d actualizados (total: %d)", inserted, updated, count)
     return count
+
+
+def _normalizar_cabecera_maestra(value) -> str:
+    normalized = unicodedata.normalize("NFD", str(value or "").strip().upper())
+    return " ".join("".join(char for char in normalized if unicodedata.category(char) != "Mn").split())
+
+
+def _numero_maestra(value):
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return None
+    raw = str(value).strip().replace("$", "").replace(" ", "")
+    if not raw or raw.lower() in {"nan", "none"}:
+        return None
+    if "," in raw and "." in raw:
+        raw = raw.replace(".", "").replace(",", ".") if raw.rfind(",") > raw.rfind(".") else raw.replace(",", "")
+    elif "," in raw:
+        raw = raw.replace(".", "").replace(",", ".")
+    elif raw.count(".") == 1 and len(raw.rsplit(".", 1)[1]) == 3:
+        raw = raw.replace(".", "")
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _enriquecer_precios_maestra_manual(df: pd.DataFrame) -> pd.DataFrame:
+    """Recupera precios de la última Maestra Excel ya persistida en el servidor."""
+    candidates = sorted(MANUAL_DIR.glob("Maestra*.xlsx"), key=lambda path: path.stat().st_mtime, reverse=True)
+    if not candidates:
+        return df
+    try:
+        raw = pd.read_excel(candidates[0], dtype=str)
+        headers = {_normalizar_cabecera_maestra(column): column for column in raw.columns}
+        sku_column = headers.get("PRODUCTO") or headers.get("SKU")
+        unit_column = headers.get("COSTO NETO EN TIENDA") or headers.get("COSTO UNITARIO") or headers.get("COSTO 0")
+        case_column = headers.get("LISTA DE PRECIO POR CASEPACK")
+        if not sku_column or not unit_column:
+            log.warning("Maestra manual sin columnas de SKU/venta reconocibles: %s", candidates[0].name)
+            return df
+        prices = pd.DataFrame({
+            "sku": raw[sku_column].astype(str).str.strip().str.replace(r"\.0$", "", regex=True),
+            "precio_venta_unitario": raw[unit_column].map(_numero_maestra),
+            "precio_venta_casepack": raw[case_column].map(_numero_maestra) if case_column else None,
+        }).drop_duplicates("sku", keep="last")
+        enriched = df.copy()
+        enriched["sku"] = enriched["sku"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+        enriched = enriched.merge(prices, on="sku", how="left", suffixes=("", "_manual"))
+        for column in ("precio_venta_unitario", "precio_venta_casepack"):
+            manual = f"{column}_manual"
+            if manual in enriched:
+                enriched[column] = enriched[manual].combine_first(enriched[column]) if column in enriched else enriched[manual]
+                enriched.drop(columns=[manual], inplace=True)
+        log.info("Precios de venta recuperados desde %s: %d SKU", candidates[0].name, int(enriched["precio_venta_unitario"].notna().sum()))
+        return enriched
+    except Exception as exc:
+        log.warning("No se pudieron recuperar precios desde la Maestra manual: %s", exc)
+        return df
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -507,6 +571,7 @@ def run_loading(archivos_proc: dict[str, Path] | None = None) -> dict[str, int]:
     log.info("--- Cargando: dim_productos (UPSERT) ---")
     try:
         df_maestro = _read_processed_csv("maestro_consolidado.csv")
+        df_maestro = _enriquecer_precios_maestra_manual(df_maestro)
         count = _upsert_dim_productos(df_maestro, engine)
         resultados[TABLA_DIM_PRODUCTOS] = count
     except Exception as exc:

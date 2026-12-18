@@ -9,6 +9,7 @@ from openpyxl import Workbook
 from api.services.costing_engine import (
     calculate_costs,
     consume_fifo,
+    inventory_valuation,
     inspect_workbook,
     line_validation_issues,
     normalize_costing_line,
@@ -289,6 +290,36 @@ def test_line_corrections_accept_comma_or_point_without_serializing_zero_or_null
     assert normalize_line_correction("precio_unitario", "1.48") == Decimal("1.48")
     with pytest.raises(ValueError):
         normalize_line_correction("volumen_total", "dato inválido")
+
+
+def test_inventory_without_lots_uses_last_definitive_cost_and_master_sale_price():
+    result = inventory_valuation(8470, 0, 0, 2500, 3500)
+
+    assert result["cantidad_valorizada"] == Decimal("8470")
+    assert result["valor_inventario_costo"] == Decimal("21175000")
+    assert result["valor_inventario_venta"] == Decimal("29645000")
+    assert result["margen_potencial_clp"] == Decimal("8470000")
+    assert result["fuente_costo"] == "ULTIMO_COSTO_DEFINITIVO"
+    assert result["estado_valorizacion"] == "COMPLETO"
+
+
+def test_partial_lots_are_completed_with_latest_cost_without_overwriting_fifo_value():
+    result = inventory_valuation(1000, 400, 100000, 300, 500)
+
+    assert result["valor_inventario_costo"] == Decimal("280000")
+    assert result["costo_vigente"] == Decimal("280")
+    assert result["valor_inventario_venta"] == Decimal("500000")
+    assert result["fuente_costo"] == "LOTES_Y_ULTIMO_COSTO"
+
+
+def test_missing_cost_is_not_presented_as_zero():
+    result = inventory_valuation(100, 0, 0, None, 500)
+
+    assert result["valor_inventario_costo"] is None
+    assert result["cantidad_pendiente_valorizar"] == Decimal("100")
+    assert result["valor_inventario_venta"] == Decimal("50000")
+    assert result["margen_potencial_clp"] is None
+    assert result["estado_valorizacion"] == "SIN_COSTO"
 
 
 @pytest.mark.skipif(not os.getenv("COSTEO_REAL_PL") or not os.getenv("COSTEO_REAL_INVOICE"), reason="Archivos comerciales reales no disponibles en CI")

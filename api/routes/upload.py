@@ -42,6 +42,34 @@ def _normalizar_cabecera_excel(value) -> str:
     return " ".join(without_accents.split())
 
 
+def _parsear_numero_maestra(value):
+    """Convierte importes CLP de Excel sin confundir miles y decimales."""
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return None
+    text_value = str(value).strip().replace("$", "").replace(" ", "")
+    if not text_value or text_value.lower() in {"nan", "none"}:
+        return None
+    if "," in text_value and "." in text_value:
+        text_value = text_value.replace(".", "").replace(",", ".") if text_value.rfind(",") > text_value.rfind(".") else text_value.replace(",", "")
+    elif "," in text_value:
+        text_value = text_value.replace(".", "").replace(",", ".")
+    elif text_value.count(".") == 1 and len(text_value.rsplit(".", 1)[1]) == 3:
+        text_value = text_value.replace(".", "")
+    try:
+        return float(text_value)
+    except ValueError:
+        return None
+
+
+def _columna_maestra(df: pd.DataFrame, aliases: list[str]):
+    normalized = {_normalizar_cabecera_excel(column): column for column in df.columns}
+    for alias in aliases:
+        column = normalized.get(_normalizar_cabecera_excel(alias))
+        if column is not None:
+            return df[column].map(_parsear_numero_maestra)
+    return pd.Series([None] * len(df), index=df.index, dtype="object")
+
+
 def _buscar_fila_cabecera_inventario(df_raw: pd.DataFrame) -> int:
     """Busca la fila que contiene la cabecera exacta STOCK UN."""
     for row_index in range(min(len(df_raw), 25)):
@@ -117,7 +145,7 @@ async def upload_maestro(
     file: UploadFile = File(...),
     authorization: str = Header(None),
 ):
-    """Sube la Maestra. UPSERT por SKU. Columna T = ump (U/E = unidades/caja)."""
+    """Sube la Maestra, incluyendo U/E y valores de venta CLP."""
     token = _get_auth_header(authorization)
     payload = decode_token(token)
     permisos = payload.get("permisos", {})
@@ -173,6 +201,15 @@ async def upload_maestro(
     else:
         sub["ump"] = None
 
+    # La maestra de FEMACO identifica el valor unitario vendido a tienda como
+    # "Costo Neto en Tienda". Se conserva también la lista por CasePack.
+    sub["precio_venta_unitario"] = _columna_maestra(
+        df, ["Costo Neto en Tienda", "Costo Unitario", "Costo 0"]
+    )
+    sub["precio_venta_casepack"] = _columna_maestra(
+        df, ["Lista de precio por CasePack", "Lista Precio CasePack"]
+    )
+
     sub = sub.fillna("")
     sub["sku"]          = sub["sku"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
     sub["codigo_femaco"] = sub["codigo_femaco"].astype(str).str.strip()
@@ -219,10 +256,14 @@ async def upload_maestro(
             """))
             conn.execute(text("ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS condicion TEXT"))
             conn.execute(text("ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS ump FLOAT"))
+            conn.execute(text("ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS precio_venta_unitario NUMERIC(18,4)"))
+            conn.execute(text("ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS precio_venta_casepack NUMERIC(18,4)"))
 
             for _, row in sub.iterrows():
                 sku_val = row["sku"] if not row["es_nuevo"] else None
                 ump_val = float(row["ump"]) if pd.notna(row.get("ump")) and row.get("ump") != "" else None
+                sale_unit = _parsear_numero_maestra(row.get("precio_venta_unitario"))
+                sale_case = _parsear_numero_maestra(row.get("precio_venta_casepack"))
 
                 if sku_val:
                     r = conn.execute(text("SELECT 1 FROM dim_productos WHERE sku=:s"), {"s": sku_val})
@@ -230,13 +271,16 @@ async def upload_maestro(
                         conn.execute(text("""
                             UPDATE dim_productos
                             SET codigo_femaco=:cf, categoria=:cat, subcategoria=:sub,
-                                formato=:fmt, estado=:cond, condicion=:cond, ump=COALESCE(:ump, ump)
+                                formato=:fmt, estado=:cond, condicion=:cond, ump=COALESCE(:ump, ump),
+                                precio_venta_unitario=COALESCE(:sale_unit, precio_venta_unitario),
+                                precio_venta_casepack=COALESCE(:sale_case, precio_venta_casepack)
                             WHERE sku=:sku
                         """), {
                             "cf": row["codigo_femaco"], "cat": row["categoria"],
                             "sub": row["subcategoria"], "fmt": row["formato"],
                             "cond": row["condicion"], 
-                            "ump": ump_val, "sku": sku_val
+                            "ump": ump_val, "sale_unit": sale_unit,
+                            "sale_case": sale_case, "sku": sku_val
                         })
                         updated += 1
                         continue
@@ -245,8 +289,9 @@ async def upload_maestro(
                     conn.execute(text("""
                         INSERT INTO dim_productos
                             (sku, codigo_femaco, nombre_producto, categoria,
-                             subcategoria, formato, estado, condicion, ump)
-                        VALUES (:sku, :cf, 'PRODUCTO NUEVO', :cat, :sub, :fmt, :cond, :cond, :ump)
+                             subcategoria, formato, estado, condicion, ump,
+                             precio_venta_unitario, precio_venta_casepack)
+                        VALUES (:sku, :cf, 'PRODUCTO NUEVO', :cat, :sub, :fmt, :cond, :cond, :ump, :sale_unit, :sale_case)
                         ON CONFLICT (sku) DO UPDATE SET
                             codigo_femaco=EXCLUDED.codigo_femaco,
                             categoria=EXCLUDED.categoria,
@@ -254,12 +299,16 @@ async def upload_maestro(
                             formato=EXCLUDED.formato,
                             estado=EXCLUDED.estado,
                             condicion=EXCLUDED.condicion,
-                            ump=COALESCE(EXCLUDED.ump, dim_productos.ump)
+                            ump=COALESCE(EXCLUDED.ump, dim_productos.ump),
+                            precio_venta_unitario=COALESCE(EXCLUDED.precio_venta_unitario, dim_productos.precio_venta_unitario),
+                            precio_venta_casepack=COALESCE(EXCLUDED.precio_venta_casepack, dim_productos.precio_venta_casepack)
                     """), {
                         "sku": sku_val or row["codigo_femaco"],
                         "cf": row["codigo_femaco"], "cat": row["categoria"],
                         "sub": row["subcategoria"], "fmt": row["formato"],
                         "cond": row["condicion"], "ump": ump_val,
+                        "sale_unit": sale_unit,
+                        "sale_case": sale_case,
                     })
                     inserted += 1
 

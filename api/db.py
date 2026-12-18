@@ -53,6 +53,8 @@ def run_migrations():
         # ── dim_productos: asegurar columna ump (U/E desde col T maestra) ─────
         "ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS ump FLOAT",
         "ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS condicion TEXT",
+        "ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS precio_venta_unitario NUMERIC(18,4)",
+        "ALTER TABLE dim_productos ADD COLUMN IF NOT EXISTS precio_venta_casepack NUMERIC(18,4)",
 
         # ── Observaciones por SKU ─────────────────────────────────────────────
         """
