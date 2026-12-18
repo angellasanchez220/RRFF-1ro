@@ -6,7 +6,9 @@ from openpyxl import load_workbook
 
 os.environ.setdefault("DB_PASS", "test-only")
 
-from api.routes.costeo import _build_operation_workbook
+from fastapi import HTTPException
+
+from api.routes.costeo import _build_operation_workbook, _validate_definitive_closure
 
 
 def test_costeo_xlsx_identifies_currencies_units_and_dynamic_expenses():
@@ -55,3 +57,28 @@ def test_costeo_xlsx_identifies_currencies_units_and_dynamic_expenses():
     assert "Flete internacional asignado (CLP)" in headers
     assert result.cell(2, headers.index("Adquisición total (USD)") + 1).data_type == "n"
     assert reopened["Resumen"]["A8"].value == "Valor de adquisición (USD)"
+
+
+def test_unbalanced_or_estimated_payment_is_warning_not_closure_blocker():
+    calculation = {
+        "pending_allocation_clp": Decimal("0"),
+        "payment_summary": {
+            "is_balanced": False,
+            "invoice_total_usd": Decimal("79340.30"),
+            "paid_total_usd": Decimal("79340.29"),
+        },
+    }
+
+    _validate_definitive_closure(calculation, 0)
+
+
+def test_unallocated_expenses_still_block_definitive_closure():
+    calculation = {"pending_allocation_clp": Decimal("0.02"), "payment_summary": {"is_balanced": True}}
+
+    try:
+        _validate_definitive_closure(calculation, 0)
+    except HTTPException as exc:
+        assert exc.status_code == 409
+        assert "gastos incorporables" in exc.detail
+    else:
+        raise AssertionError("Los gastos sin asignar deben continuar bloqueando el cierre")

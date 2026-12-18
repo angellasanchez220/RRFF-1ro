@@ -583,6 +583,14 @@ def calculate_operation(operation_id: str, body: CalculateInput, _: dict = Depen
         raise HTTPException(409, str(exc)) from exc
 
 
+def _validate_definitive_closure(calculation: dict, blocking_discrepancies: int) -> None:
+    """Los pagos son información financiera auditable, no un bloqueo operativo."""
+    if abs(Decimal(str(calculation["pending_allocation_clp"]))) > Decimal("0.01"):
+        raise HTTPException(409, "Existen gastos incorporables pendientes de asignación")
+    if blocking_discrepancies:
+        raise HTTPException(409, f"Existen {blocking_discrepancies} discrepancias bloqueantes sin resolver")
+
+
 @router.post("/operations/{operation_id}/close")
 def close_operation(operation_id: str, body: CloseInput, payload: dict = Depends(require_permission("can_manage_costeo"))):
     target = body.estado.upper()
@@ -595,23 +603,8 @@ def close_operation(operation_id: str, body: CloseInput, payload: dict = Depends
         if not operation or operation.estado not in {"BORRADOR", "ESTIMADO"}:
             raise HTTPException(409, "La operación no admite cierre")
         if target == "DEFINITIVO":
-            if not calculation["payment_summary"]["is_balanced"]:
-                summary = calculation["payment_summary"]
-                difference_label = "Saldo pendiente" if summary["pending_usd"] > 0 else "Exceso pendiente de conciliación"
-                difference = summary["pending_usd"] or summary["excess_usd"]
-                raise HTTPException(409, f"Total Invoice: USD {_format_decimal_cl(summary['invoice_total_usd'])}. Pagos registrados: USD {_format_decimal_cl(summary['paid_total_usd'])}. {difference_label}: USD {_format_decimal_cl(difference)}. Revisa la asignación de pagos antes de cerrar el costeo.")
-            if abs(Decimal(str(calculation["pending_allocation_clp"]))) > Decimal("0.01"):
-                raise HTTPException(409, "Existen gastos incorporables pendientes de asignación")
             blocking = conn.execute(text("SELECT COUNT(*) FROM costeo_discrepancias WHERE operacion_id=:op AND bloqueante AND NOT resuelta"), {"op": operation_id}).scalar()
-            if blocking:
-                raise HTTPException(409, f"Existen {blocking} discrepancias bloqueantes sin resolver")
-            estimated = conn.execute(text("SELECT COUNT(*) FROM costeo_pagos WHERE operacion_id=:op AND es_estimacion"), {"op": operation_id}).scalar()
-            if estimated:
-                raise HTTPException(409, "Un costeo definitivo no puede contener pagos estimados")
-            invoice_total = _invoice_total(conn, operation_id)
-            paid_total = Decimal(str(conn.execute(text("SELECT COALESCE(SUM(monto_usd),0) FROM costeo_pagos WHERE operacion_id=:op"), {"op": operation_id}).scalar() or 0))
-            if invoice_total <= 0 or abs(invoice_total - paid_total) > Decimal("0.01"):
-                raise HTTPException(409, f"Total Invoice: USD {_format_decimal_cl(invoice_total)}. Pagos registrados: USD {_format_decimal_cl(paid_total)}. Revisa la asignación de pagos antes de cerrar el costeo.")
+            _validate_definitive_closure(calculation, int(blocking or 0))
         version_number = int(operation.version_actual or 0) + 1
         version_id = _id("ver")
         snapshot = {"operation": _rowdict(operation), "calculation": calculation}
