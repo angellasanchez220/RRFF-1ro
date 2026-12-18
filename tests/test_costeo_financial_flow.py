@@ -8,24 +8,16 @@ os.environ.setdefault("DB_PASS", "test-only")
 
 from fastapi import HTTPException
 
-from api.routes.costeo import _build_operation_workbook, _validate_definitive_closure, _validate_operation_deletion
+from api.routes.costeo import _build_operation_workbook, _operation_deletion_impact, _validate_definitive_closure
 from api.routes.upload import _columna_maestra, _parsear_numero_maestra
 
 
-def test_costeo_can_be_deleted_before_affecting_inventory():
-    _validate_operation_deletion(0, 0)
-
-
-def test_costeo_with_inventory_impact_requires_rectification():
-    for receipts, lots in ((1, 0), (0, 1), (1, 1)):
-        try:
-            _validate_operation_deletion(receipts, lots)
-        except HTTPException as exc:
-            assert exc.status_code == 409
-            assert "inventario" in exc.detail
-            assert "rectificación" in exc.detail
-        else:
-            raise AssertionError("Debe bloquear la eliminación si ya existe impacto en inventario")
+def test_costeo_deletion_reports_inventory_impact_without_blocking():
+    assert _operation_deletion_impact(2, 4, 1) == {
+        "recepciones_eliminadas": 2,
+        "lotes_eliminados": 4,
+        "lotes_con_consumo": 1,
+    }
 
 
 def test_costeo_xlsx_identifies_currencies_units_and_dynamic_expenses():

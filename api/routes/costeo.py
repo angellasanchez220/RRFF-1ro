@@ -92,13 +92,12 @@ def _audit(conn, entity: str, entity_id: str, action: str, user: str, detail: An
     """), {"id": _id("audit"), "entity": entity, "entity_id": entity_id, "action": action, "user": user, "detail": _json(detail or {})})
 
 
-def _validate_operation_deletion(receipts: int, lots: int) -> None:
-    if receipts or lots:
-        raise HTTPException(
-            409,
-            "No se puede eliminar este costeo porque ya generó recepciones o lotes de inventario. "
-            "Utiliza una rectificación para conservar FIFO y la trazabilidad.",
-        )
+def _operation_deletion_impact(receipts: int, lots: int, consumed_lots: int) -> dict:
+    return {
+        "recepciones_eliminadas": int(receipts or 0),
+        "lotes_eliminados": int(lots or 0),
+        "lotes_con_consumo": int(consumed_lots or 0),
+    }
 
 
 class OperationCreate(BaseModel):
@@ -393,7 +392,11 @@ def delete_operation(operation_id: str, payload: dict = Depends(require_permissi
             text("SELECT COUNT(*) FROM inventario_lotes_valorizados WHERE operacion_id=:id"),
             {"id": operation_id},
         ).scalar() or 0)
-        _validate_operation_deletion(receipts, lots)
+        consumed_lots = int(conn.execute(
+            text("SELECT COUNT(*) FROM inventario_lotes_valorizados WHERE operacion_id=:id AND cantidad_consumida>0"),
+            {"id": operation_id},
+        ).scalar() or 0)
+        impact = _operation_deletion_impact(receipts, lots, consumed_lots)
 
         document_paths = [Path(row.ruta) for row in conn.execute(
             text("SELECT ruta FROM costeo_documentos WHERE operacion_id=:id"),
@@ -410,8 +413,84 @@ def delete_operation(operation_id: str, payload: dict = Depends(require_permissi
                 "referencia": operation_data.get("referencia"),
                 "estado": operation_data.get("estado"),
                 "proveedor": operation_data.get("proveedor"),
+                **impact,
             },
         )
+
+        # Si una maquila consumió unidades de estos lotes, su producto físico se
+        # conserva, pero la valorización deja de ser confiable y debe recalcularse.
+        transformations = conn.execute(text("""
+            SELECT DISTINCT t.id
+            FROM inventario_lote_movimientos m
+            JOIN inventario_lotes_valorizados l ON l.id=m.lote_id
+            JOIN costeo_transformaciones_maquila t
+              ON CAST(t.liquidacion_id AS TEXT)=m.referencia_id
+            WHERE l.operacion_id=:id AND m.referencia_tipo='LIQUIDACION_MAQUILA'
+        """), {"id": operation_id}).fetchall()
+        for transformation in transformations:
+            conn.execute(text("""
+                UPDATE costeo_transformaciones_maquila
+                SET estado='PENDIENTE_VALORIZACION',
+                    detalle=detalle || CAST(:detail AS JSONB)
+                WHERE id=:id
+            """), {
+                "id": transformation.id,
+                "detail": _json({"motivo": "Costeo de origen eliminado", "operacion_eliminada": operation_id}),
+            })
+            conn.execute(text("""
+                UPDATE inventario_lotes_valorizados
+                SET es_estimado=TRUE
+                WHERE tipo_origen='MAQUILA' AND origen_id=:id
+            """), {"id": transformation.id})
+
+        # Las conciliaciones que apuntaban a un movimiento eliminado deben
+        # revisarse; no se conserva una conciliación aparentemente válida.
+        conn.execute(text("""
+            UPDATE inventario_conciliaciones
+            SET movimiento_id=NULL,
+                estado='PENDIENTE_RECALCULO',
+                detalle=detalle || CAST(:detail AS JSONB)
+            WHERE movimiento_id IN (
+                SELECT target.id
+                FROM inventario_lote_movimientos target
+                WHERE target.id IN (
+                    SELECT m.id FROM inventario_lote_movimientos m
+                    JOIN inventario_lotes_valorizados l ON l.id=m.lote_id
+                    WHERE l.operacion_id=:id
+                ) OR EXISTS (
+                    SELECT 1 FROM inventario_lote_movimientos source
+                    JOIN inventario_lotes_valorizados l ON l.id=source.lote_id
+                    WHERE l.operacion_id=:id
+                      AND source.referencia_tipo=target.referencia_tipo
+                      AND source.referencia_id=target.referencia_id
+                )
+            )
+        """), {
+            "id": operation_id,
+            "detail": _json({"motivo": "Costeo de origen eliminado", "operacion_eliminada": operation_id}),
+        })
+        conn.execute(text("""
+            UPDATE inventario_lote_movimientos target
+            SET costo_unitario_clp=NULL,
+                costo_total_clp=NULL,
+                metadata=metadata || CAST(:detail AS JSONB)
+            WHERE target.lote_id IS NULL AND EXISTS (
+                SELECT 1 FROM inventario_lote_movimientos source
+                JOIN inventario_lotes_valorizados l ON l.id=source.lote_id
+                WHERE l.operacion_id=:id
+                  AND source.referencia_tipo=target.referencia_tipo
+                  AND source.referencia_id=target.referencia_id
+            )
+        """), {
+            "id": operation_id,
+            "detail": _json({"valorizacion_invalida": True, "operacion_eliminada": operation_id}),
+        })
+        conn.execute(text("""
+            DELETE FROM inventario_lote_movimientos
+            WHERE lote_id IN (SELECT id FROM inventario_lotes_valorizados WHERE operacion_id=:id)
+        """), {"id": operation_id})
+        conn.execute(text("DELETE FROM inventario_lotes_valorizados WHERE operacion_id=:id"), {"id": operation_id})
+        conn.execute(text("DELETE FROM costeo_recepciones WHERE operacion_id=:id"), {"id": operation_id})
         # Las versiones no tienen borrado en cascada; sus resultados sí.
         conn.execute(text("DELETE FROM costeo_versiones WHERE operacion_id=:id"), {"id": operation_id})
         conn.execute(text("DELETE FROM costeo_operaciones WHERE id=:id"), {"id": operation_id})
@@ -430,7 +509,7 @@ def delete_operation(operation_id: str, payload: dict = Depends(require_permissi
         operation_directory.rmdir()
     except OSError:
         pass
-    return {"ok": True, "id": operation_id, "estado": operation_data.get("estado")}
+    return {"ok": True, "id": operation_id, "estado": operation_data.get("estado"), **impact}
 
 
 @router.get("/operations/{operation_id}/lines")

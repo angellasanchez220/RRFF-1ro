@@ -61,7 +61,7 @@ export default function Costeo() {
   async function removeOperation(row) {
     const reference = row.referencia || row.id.slice(-8);
     const confirmed = window.confirm(
-      `¿Eliminar el costeo "${reference}"?\n\nSe eliminarán sus documentos, pagos, gastos y resultados guardados. Esta acción no puede deshacerse.`,
+      `¿Eliminar definitivamente el costeo "${reference}"?\n\nSe eliminarán también sus recepciones, lotes, movimientos, documentos, pagos, gastos y resultados. Esta acción no puede deshacerse.`,
     );
     if (!confirmed) return;
     setLoading(true); setError('');
@@ -111,7 +111,7 @@ function Summary({ summary, operations, onNew, onResume, onDelete }) {
 function Operations({ rows, compact = false, onResume, onDelete }) {
   if (!rows.length) return <Empty>Todavía no hay operaciones de costeo guardadas.</Empty>;
   const hasActions = onResume || onDelete;
-  return <div className="cost-table-wrap"><table className="cost-table"><thead><tr><th>Referencia</th><th>Proveedor</th><th>PI</th><th>Estado</th><th>Discrepancias</th><th>Actualizado</th>{hasActions && <th>Acciones</th>}</tr></thead><tbody>{rows.map(row => <tr key={row.id}><td><strong>{row.referencia || row.id.slice(-8)}</strong></td><td>{row.proveedor || 'Sin informar'}</td><td>{Array.isArray(row.pi_referencias) ? row.pi_referencias.join(', ') : '—'}</td><td><Status value={row.estado} /></td><td className={row.discrepancias_pendientes ? 'cost-danger' : ''}>{row.discrepancias_pendientes || 0}</td><td>{row.actualizado_en ? new Date(row.actualizado_en).toLocaleString('es-CL') : '—'}</td>{hasActions && <td><div className="cost-row-actions">{onResume && ['BORRADOR','ESTIMADO','RECTIFICADO'].includes(row.estado) && <button className="cost-link" onClick={() => onResume(row.id)}>Continuar</button>}{onDelete && <button className="cost-delete" onClick={() => onDelete(row)}>Eliminar</button>}</div></td>}</tr>)}</tbody></table>{!compact && <p className="cost-table-note">Puedes eliminar un costeo equivocado mientras no haya generado recepciones ni lotes. Los costeos con impacto en inventario deben rectificarse para conservar la trazabilidad.</p>}</div>;
+  return <div className="cost-table-wrap"><table className="cost-table"><thead><tr><th>Referencia</th><th>Proveedor</th><th>PI</th><th>Estado</th><th>Discrepancias</th><th>Actualizado</th>{hasActions && <th>Acciones</th>}</tr></thead><tbody>{rows.map(row => <tr key={row.id}><td><strong>{row.referencia || row.id.slice(-8)}</strong></td><td>{row.proveedor || 'Sin informar'}</td><td>{Array.isArray(row.pi_referencias) ? row.pi_referencias.join(', ') : '—'}</td><td><Status value={row.estado} /></td><td className={row.discrepancias_pendientes ? 'cost-danger' : ''}>{row.discrepancias_pendientes || 0}</td><td>{row.actualizado_en ? new Date(row.actualizado_en).toLocaleString('es-CL') : '—'}</td>{hasActions && <td><div className="cost-row-actions">{onResume && ['BORRADOR','ESTIMADO','RECTIFICADO'].includes(row.estado) && <button className="cost-link" onClick={() => onResume(row.id)}>Continuar</button>}{onDelete && <button className="cost-delete" onClick={() => onDelete(row)}>Eliminar</button>}</div></td>}</tr>)}</tbody></table>{!compact && <p className="cost-table-note">La eliminación es definitiva e incluye cualquier recepción, lote y movimiento generado por el costeo. La acción queda registrada en auditoría.</p>}</div>;
 }
 
 function normalizeStoredLine(row) {
