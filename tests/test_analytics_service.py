@@ -3,7 +3,7 @@ import pandas as pd
 from sqlalchemy import create_engine
 from openpyxl import load_workbook
 from io import BytesIO
-from api.services.analytics_service import AnalyticsService, apply_filters, compare_periods, pareto, ranking, resolve_fields
+from api.services.analytics_service import AnalyticsService, apply_filters, build_inventory_financial_kpis, compare_periods, pareto, ranking, resolve_fields
 
 
 ROWS = [
@@ -54,6 +54,26 @@ class AnalyticsRulesTest(unittest.TestCase):
         result=AnalyticsService._filter_fact(df,{'familia':['CR'],'tienda':['A'],'desde':'2026-01-01'})
         self.assertEqual(result.sku.tolist(),['1'])
 
+    def test_inventory_financial_cards_separate_cost_sale_and_store_value(self):
+        result = build_inventory_financial_kpis(
+            [{"stock": 100, "lot_quantity": 40, "lot_value": 8000, "last_cost": 250, "sale_price": 500}],
+            [{"stock": 30, "sale_price": 500}, {"stock": 20, "sale_price": 500}],
+        )
+        self.assertEqual(result["femaco_cost_clp"]["value"], 23000)
+        self.assertEqual(result["femaco_sale_clp"]["value"], 50000)
+        self.assertEqual(result["stores_sale_clp"]["value"], 25000)
+        self.assertFalse(result["femaco_cost_clp"]["partial"])
+
+    def test_inventory_financial_cards_report_missing_prices_instead_of_zero(self):
+        result = build_inventory_financial_kpis(
+            [{"stock": 10, "lot_quantity": 0, "lot_value": 0, "last_cost": None, "sale_price": None}],
+            [{"stock": 7, "sale_price": None}],
+        )
+        self.assertIsNone(result["femaco_cost_clp"]["value"])
+        self.assertIsNone(result["femaco_sale_clp"]["value"])
+        self.assertIsNone(result["stores_sale_clp"]["value"])
+        self.assertEqual(result["stores_sale_clp"]["missing_price_units"], 7)
+
 
 class AnalyticsHistoricalSourceTest(unittest.TestCase):
     def setUp(self):
@@ -72,8 +92,19 @@ class AnalyticsHistoricalSourceTest(unittest.TestCase):
         ]).to_sql('planificacion_sop', self.engine, index=False)
         pd.DataFrame([
             {'sku':'SKU-1','familia':'Familia 1','categoria':'Categoría 1',
-             'subcategoria':'Subcategoría 1','formato':'CR'}
+             'subcategoria':'Subcategoría 1','formato':'CR','codigo_femaco':'F-1',
+             'stock_act':100,'precio_venta_unitario':500}
         ]).to_sql('dim_productos', self.engine, index=False)
+        pd.DataFrame(columns=['id','sku','cantidad_remanente','valor_remanente_clp','creado_en']).to_sql(
+            'inventario_lotes_valorizados', self.engine, index=False)
+        pd.DataFrame([{'id':'v1','estado':'DEFINITIVO','creado_en':'2026-11-30'}]).to_sql(
+            'costeo_versiones', self.engine, index=False)
+        pd.DataFrame([{'version_id':'v1','sku':'F-1','costo_unitario_clp':250}]).to_sql(
+            'costeo_resultados', self.engine, index=False)
+        pd.DataFrame([
+            {'sku':'SKU-1','tienda':'Tienda Norte','periodo':'2026-10-01','stock_fisico':10,'valor_stock':1000},
+            {'sku':'SKU-1','tienda':'Tienda Norte','periodo':'2026-11-01','stock_fisico':8,'valor_stock':800},
+        ]).to_sql('analytics_inventario_tienda_mensual', self.engine, index=False)
         self.service = AnalyticsService(self.engine)
 
     def test_metadata_checks_rows_periods_and_store_dimension(self):
@@ -114,6 +145,14 @@ class AnalyticsHistoricalSourceTest(unittest.TestCase):
                 "UPDATE analytics_sellout_mensual SET unidades = 99 WHERE tienda = 'Tienda Norte'")
         current = self.service.metadata()['data_version']
         self.assertNotEqual(previous, current)
+
+    def test_executive_inventory_financial_uses_costeo_master_and_latest_store_snapshot(self):
+        result = self.service._inventory_financial_kpis({})
+
+        self.assertEqual(result['femaco_cost_clp']['value'], 25000)
+        self.assertEqual(result['femaco_sale_clp']['value'], 50000)
+        self.assertEqual(result['stores_sale_clp']['value'], 4000)
+        self.assertEqual(result['stores_sale_clp']['period'], '2026-11-01')
 
 
 if __name__ == '__main__':

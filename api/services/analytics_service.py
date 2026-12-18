@@ -17,6 +17,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from io import BytesIO
 from api.services.analytics_advanced import classify_abc, classify_xyz, growth_contribution, build_heatmap
+from api.services.costing_engine import inventory_valuation
 
 
 FIELD_CANDIDATES = {
@@ -124,6 +125,49 @@ def compare_periods(current: float | None, previous: float | None) -> dict:
             "diferencia": difference,
             "variacion_pct": difference / abs(_finite(previous)) * 100 if _finite(previous) != 0 else None,
             "status": "ok" if previous != 0 else "base_cero"}
+
+
+def build_inventory_financial_kpis(products: list[dict], stores: list[dict] | None = None) -> dict:
+    """Agrega inventario FEMACO y tiendas sin convertir faltantes en cero."""
+    cost_total = 0.0
+    sale_total = 0.0
+    cost_available = sale_available = False
+    pending_cost_units = 0.0
+    missing_sale_skus = 0
+    for row in products:
+        valuation = inventory_valuation(
+            row.get("stock"), row.get("lot_quantity"), row.get("lot_value"),
+            row.get("last_cost"), row.get("sale_price"),
+        )
+        stock = _finite(row.get("stock"))
+        if valuation["valor_inventario_costo"] is not None:
+            cost_total += _finite(valuation["valor_inventario_costo"])
+            cost_available = True
+        if valuation["valor_inventario_venta"] is not None:
+            sale_total += _finite(valuation["valor_inventario_venta"])
+            sale_available = True
+        elif stock > 0:
+            missing_sale_skus += 1
+        pending_cost_units += _finite(valuation["cantidad_pendiente_valorizar"])
+    store_total = 0.0
+    store_available = False
+    missing_store_units = 0.0
+    for row in stores or []:
+        stock = max(_finite(row.get("stock")), 0.0)
+        price = row.get("sale_price")
+        if price is None or _finite(price) <= 0:
+            missing_store_units += stock
+            continue
+        store_total += stock * _finite(price)
+        store_available = True
+    return {
+        "femaco_cost_clp": {"value": cost_total if cost_available else None,
+                            "pending_units": pending_cost_units, "partial": pending_cost_units > 0},
+        "femaco_sale_clp": {"value": sale_total if sale_available else None,
+                            "missing_price_skus": missing_sale_skus, "partial": missing_sale_skus > 0},
+        "stores_sale_clp": {"value": store_total if store_available else None,
+                            "missing_price_units": missing_store_units, "partial": missing_store_units > 0},
+    }
 
 
 class AnalyticsService:
@@ -347,6 +391,7 @@ class AnalyticsService:
             inventory_value = _finite(scoped.valor.sum())
             periods = pd.to_datetime(scoped.periodo, errors="coerce")
             inventory_period = str(periods.max().date()) if periods.notna().any() else None
+        inventory_financial = self._inventory_financial_kpis(filters or {})
         return {
             "kpis": kpis,
             "concentration": {"products": concentration(product_rank), "stores": concentration(store_rank)},
@@ -355,9 +400,82 @@ class AnalyticsService:
                 "format": self.ranked("formato", sales_metric, filters, 0, False).get("items", []),
             },
             "inventory_value": {"value": inventory_value, "period": inventory_period, "source": inventory_source},
+            "inventory_financial": inventory_financial,
             "risks": self.alerts(filters),
             "metric_used_for_participation": sales_metric,
         }
+
+    def _inventory_financial_kpis(self, filters: dict) -> dict:
+        """Valor actual a costo y venta, usando Costeo + Maestra + último snapshot de tiendas."""
+        unavailable = {
+            "femaco_cost_clp": {"value": None, "reason": "Fuentes de Costeo no disponibles"},
+            "femaco_sale_clp": {"value": None, "reason": "Precio de venta de Maestra no disponible"},
+            "stores_sale_clp": {"value": None, "reason": "Inventario de tiendas no disponible"},
+        }
+        try:
+            with self.engine.connect() as conn:
+                products = pd.read_sql(text("""
+                    SELECT p.sku,p.codigo_femaco,p.familia,p.categoria,p.subcategoria,p.formato,
+                           COALESCE(p.stock_act,0) AS stock,p.precio_venta_unitario AS sale_price,
+                           COALESCE(SUM(l.cantidad_remanente),0) AS lot_quantity,
+                           COALESCE(SUM(l.valor_remanente_clp),0) AS lot_value,
+                           (SELECT r.costo_unitario_clp
+                              FROM costeo_resultados r JOIN costeo_versiones v ON v.id=r.version_id
+                             WHERE (r.sku=p.sku OR r.sku=p.codigo_femaco) AND v.estado='DEFINITIVO'
+                             ORDER BY v.creado_en DESC LIMIT 1) AS last_cost
+                      FROM dim_productos p
+                      LEFT JOIN inventario_lotes_valorizados l
+                        ON (l.sku=p.sku OR l.sku=p.codigo_femaco) AND l.cantidad_remanente>0
+                     GROUP BY p.sku,p.codigo_femaco,p.familia,p.categoria,p.subcategoria,p.formato,
+                              p.stock_act,p.precio_venta_unitario
+                """), conn)
+            product_filters = {key: value for key, value in filters.items() if key in {"sku", "codigo", "familia", "formato"}}
+            products = apply_filters(products, product_filters, resolve_fields(products.columns))
+            product_rows = products[["stock", "sale_price", "lot_quantity", "lot_value", "last_cost"]].to_dict("records")
+
+            lookup = {}
+            for row in products.to_dict("records"):
+                info = {"sale_price": row.get("sale_price"), "familia": row.get("familia") or row.get("categoria") or row.get("subcategoria"),
+                        "formato": row.get("formato"), "codigo": row.get("codigo_femaco"), "sku": row.get("sku")}
+                for key in (row.get("sku"), row.get("codigo_femaco")):
+                    if key is not None and str(key).strip():
+                        lookup[str(key).strip()] = info
+
+            store_rows = []
+            store_period = None
+            fact, source = self.fact_dataset("inventario_unidades")
+            if fact is not None and not fact.empty:
+                base_filters = {key: value for key, value in filters.items() if key in {"tienda", "tienda_id", "desde", "hasta"}}
+                scoped = self._filter_fact(fact, base_filters).copy()
+                scoped["_master"] = scoped["sku"].fillna("").astype(str).str.strip().map(lookup)
+                scoped = scoped[scoped["_master"].notna()]
+                for key in ("familia", "formato"):
+                    values = filters.get(key)
+                    if values:
+                        wanted = {str(value) for value in (values if isinstance(values, list) else [values])}
+                        scoped = scoped[scoped["_master"].map(lambda item: str(item.get(key) or "") in wanted)]
+                if filters.get("sku"):
+                    wanted = {str(value) for value in (filters["sku"] if isinstance(filters["sku"], list) else [filters["sku"]])}
+                    scoped = scoped[scoped["_master"].map(lambda item: str(item.get("sku") or "") in wanted)]
+                if filters.get("codigo"):
+                    wanted = {str(value) for value in (filters["codigo"] if isinstance(filters["codigo"], list) else [filters["codigo"]])}
+                    scoped = scoped[scoped["_master"].map(lambda item: str(item.get("codigo") or "") in wanted)]
+                periods = pd.to_datetime(scoped.get("periodo"), errors="coerce")
+                if periods.notna().any():
+                    latest = periods.max()
+                    scoped = scoped[periods == latest]
+                    store_period = str(latest.date())
+                store_rows = [{"stock": row.get("valor"), "sale_price": row.get("_master", {}).get("sale_price")}
+                              for row in scoped.to_dict("records")]
+            result = build_inventory_financial_kpis(product_rows, store_rows)
+            result["femaco_cost_clp"].update({"source": "Costeo + stock FEMACO"})
+            result["femaco_sale_clp"].update({"source": "Maestra + stock FEMACO"})
+            result["stores_sale_clp"].update({"source": (source or {}).get("source") if isinstance(source, dict) else source,
+                                               "period": store_period})
+            return result
+        except Exception as exc:
+            unavailable["femaco_cost_clp"]["reason"] = str(exc)
+            return unavailable
 
     def ranked(self, dimension, metric, filters=None, limit=20, bottom=False):
         requested_metric = metric
