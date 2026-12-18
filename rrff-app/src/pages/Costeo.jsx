@@ -3,7 +3,7 @@ import {
   calculateCosteo, closeCosteo, createCosteoOperation, createCosteoReceipt,
   correctCosteoLine,
   createExpenseCatalogItem, createExpenseTemplate,
-  downloadCosteoXlsx, fetchCosteoOperations, fetchCosteoSummary, fetchCurrentCosts,
+  deleteCosteoOperation, downloadCosteoXlsx, fetchCosteoOperations, fetchCosteoSummary, fetchCurrentCosts,
   fetchCosteoLines, fetchCosteoOperation, fetchExpenseCatalog, fetchExpenseTemplates, fetchReceivableCosteo, fetchValuedLots, previewCosteoDocuments,
   saveCosteoExpenses, saveCosteoPayments, uploadCosteoDocument,
   updateExpenseCatalogItem, updateExpenseTemplate,
@@ -58,6 +58,22 @@ export default function Costeo() {
     refresh();
   }, [refresh]);
 
+  async function removeOperation(row) {
+    const reference = row.referencia || row.id.slice(-8);
+    const confirmed = window.confirm(
+      `¿Eliminar el costeo "${reference}"?\n\nSe eliminarán sus documentos, pagos, gastos y resultados guardados. Esta acción no puede deshacerse.`,
+    );
+    if (!confirmed) return;
+    setLoading(true); setError('');
+    try {
+      await deleteCosteoOperation(row.id);
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+      setLoading(false);
+    }
+  }
+
   return <main className="cost-page">
     <header className="cost-heading">
       <div><p className="eyebrow">CONTROL FINANCIERO E INVENTARIO</p><h1>Costeo</h1><p>Importaciones, gastos volumétricos, lotes y valorización FIFO.</p></div>
@@ -66,9 +82,9 @@ export default function Costeo() {
     <nav className="cost-tabs" aria-label="Secciones de Costeo">{TABS.map(item => <button key={item} className={tab === item ? 'active' : ''} onClick={() => setTab(item)}>{item}</button>)}</nav>
     {error && <div className="cost-alert error">⚠ {error}</div>}
     {loading ? <div className="cost-loading">Actualizando información…</div> : <>
-      {tab === 'Resumen' && <Summary summary={summary} operations={operations} onNew={() => { setResumeId(''); setTab('Nuevo costeo'); }} onResume={id => { setResumeId(id); setTab('Nuevo costeo'); }} />}
+      {tab === 'Resumen' && <Summary summary={summary} operations={operations} onNew={() => { setResumeId(''); setTab('Nuevo costeo'); }} onResume={id => { setResumeId(id); setTab('Nuevo costeo'); }} onDelete={removeOperation} />}
       {tab === 'Nuevo costeo' && <NewCosting key={resumeId || 'new'} resumeId={resumeId} onDone={() => { setResumeId(''); setTab('Historial'); refresh(); }} />}
-      {tab === 'Historial' && <Operations rows={operations} onResume={id => { setResumeId(id); setTab('Nuevo costeo'); }} />}
+      {tab === 'Historial' && <Operations rows={operations} onResume={id => { setResumeId(id); setTab('Nuevo costeo'); }} onDelete={removeOperation} />}
       {tab === 'Costos por SKU' && <Costs rows={costs} />}
       {tab === 'Lotes e inventario' && <Lots rows={lots} operations={operations} onSaved={refresh} />}
       {tab === 'Conciliaciones' && <Empty>Las diferencias entre snapshots aparecerán aquí después de la primera comparación de inventarios.</Empty>}
@@ -77,7 +93,7 @@ export default function Costeo() {
   </main>;
 }
 
-function Summary({ summary, operations, onNew, onResume }) {
+function Summary({ summary, operations, onNew, onResume, onDelete }) {
   return <>
     <section className="cost-metrics">
       <Metric label="Operaciones abiertas" value={summary.abiertas || 0} hint="Borradores y estimaciones" />
@@ -88,13 +104,14 @@ function Summary({ summary, operations, onNew, onResume }) {
       <Metric label="Margen potencial del stock" value={money.format(summary.margen_potencial_clp)} hint={Number(summary.unidades_pendientes_valorizar) ? `${number.format(summary.unidades_pendientes_valorizar)} unidades aún sin costo` : Number(summary.sku_sin_precio_venta) ? 'Pendiente hasta completar los valores de venta' : 'Venta menos costo del inventario vigente'} />
       <Metric label="Discrepancias" value={summary.discrepancias || 0} hint="Pendientes de resolver" />
     </section>
-    <section className="cost-panel"><div className="cost-panel-head"><div><h2>Actividad reciente</h2><p>Costeos guardados y estado de revisión</p></div><button className="cost-link" onClick={onNew}>Crear operación</button></div><Operations rows={operations.slice(0, 6)} compact onResume={onResume} /></section>
+    <section className="cost-panel"><div className="cost-panel-head"><div><h2>Actividad reciente</h2><p>Costeos guardados y estado de revisión</p></div><button className="cost-link" onClick={onNew}>Crear operación</button></div><Operations rows={operations.slice(0, 6)} compact onResume={onResume} onDelete={onDelete} /></section>
   </>;
 }
 
-function Operations({ rows, compact = false, onResume }) {
+function Operations({ rows, compact = false, onResume, onDelete }) {
   if (!rows.length) return <Empty>Todavía no hay operaciones de costeo guardadas.</Empty>;
-  return <div className="cost-table-wrap"><table className="cost-table"><thead><tr><th>Referencia</th><th>Proveedor</th><th>PI</th><th>Estado</th><th>Discrepancias</th><th>Actualizado</th>{onResume && <th>Acción</th>}</tr></thead><tbody>{rows.map(row => <tr key={row.id}><td><strong>{row.referencia || row.id.slice(-8)}</strong></td><td>{row.proveedor || 'Sin informar'}</td><td>{Array.isArray(row.pi_referencias) ? row.pi_referencias.join(', ') : '—'}</td><td><Status value={row.estado} /></td><td className={row.discrepancias_pendientes ? 'cost-danger' : ''}>{row.discrepancias_pendientes || 0}</td><td>{row.actualizado_en ? new Date(row.actualizado_en).toLocaleString('es-CL') : '—'}</td>{onResume && <td>{['BORRADOR','ESTIMADO','RECTIFICADO'].includes(row.estado) ? <button className="cost-link" onClick={() => onResume(row.id)}>Continuar</button> : '—'}</td>}</tr>)}</tbody></table>{!compact && <p className="cost-table-note">Los costeos definitivos son inmutables; cualquier cambio genera una rectificación auditable.</p>}</div>;
+  const hasActions = onResume || onDelete;
+  return <div className="cost-table-wrap"><table className="cost-table"><thead><tr><th>Referencia</th><th>Proveedor</th><th>PI</th><th>Estado</th><th>Discrepancias</th><th>Actualizado</th>{hasActions && <th>Acciones</th>}</tr></thead><tbody>{rows.map(row => <tr key={row.id}><td><strong>{row.referencia || row.id.slice(-8)}</strong></td><td>{row.proveedor || 'Sin informar'}</td><td>{Array.isArray(row.pi_referencias) ? row.pi_referencias.join(', ') : '—'}</td><td><Status value={row.estado} /></td><td className={row.discrepancias_pendientes ? 'cost-danger' : ''}>{row.discrepancias_pendientes || 0}</td><td>{row.actualizado_en ? new Date(row.actualizado_en).toLocaleString('es-CL') : '—'}</td>{hasActions && <td><div className="cost-row-actions">{onResume && ['BORRADOR','ESTIMADO','RECTIFICADO'].includes(row.estado) && <button className="cost-link" onClick={() => onResume(row.id)}>Continuar</button>}{onDelete && <button className="cost-delete" onClick={() => onDelete(row)}>Eliminar</button>}</div></td>}</tr>)}</tbody></table>{!compact && <p className="cost-table-note">Puedes eliminar un costeo equivocado mientras no haya generado recepciones ni lotes. Los costeos con impacto en inventario deben rectificarse para conservar la trazabilidad.</p>}</div>;
 }
 
 function normalizeStoredLine(row) {

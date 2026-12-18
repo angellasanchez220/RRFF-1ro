@@ -92,6 +92,15 @@ def _audit(conn, entity: str, entity_id: str, action: str, user: str, detail: An
     """), {"id": _id("audit"), "entity": entity, "entity_id": entity_id, "action": action, "user": user, "detail": _json(detail or {})})
 
 
+def _validate_operation_deletion(receipts: int, lots: int) -> None:
+    if receipts or lots:
+        raise HTTPException(
+            409,
+            "No se puede eliminar este costeo porque ya generó recepciones o lotes de inventario. "
+            "Utiliza una rectificación para conservar FIFO y la trazabilidad.",
+        )
+
+
 class OperationCreate(BaseModel):
     proveedor: str = ""
     referencia: str = ""
@@ -363,6 +372,65 @@ def get_operation(operation_id: str, _: dict = Depends(require_authenticated)):
     payment_data = [_rowdict(row) for row in payments]
     payment_summary = payment_reconciliation(invoice_total, payment_data)
     return {"operation": _rowdict(operation), "documents": [_rowdict(row) for row in documents], "discrepancies": [_rowdict(row) for row in discrepancies], "payments": payment_data, "expenses": [_rowdict(row) for row in expenses], **payment_summary}
+
+
+@router.delete("/operations/{operation_id}")
+def delete_operation(operation_id: str, payload: dict = Depends(require_permission("can_manage_costeo"))):
+    document_paths: list[Path] = []
+    with engine.begin() as conn:
+        operation = conn.execute(
+            text("SELECT * FROM costeo_operaciones WHERE id=:id FOR UPDATE"),
+            {"id": operation_id},
+        ).fetchone()
+        if not operation:
+            raise HTTPException(404, "Operación no encontrada")
+
+        receipts = int(conn.execute(
+            text("SELECT COUNT(*) FROM costeo_recepciones WHERE operacion_id=:id"),
+            {"id": operation_id},
+        ).scalar() or 0)
+        lots = int(conn.execute(
+            text("SELECT COUNT(*) FROM inventario_lotes_valorizados WHERE operacion_id=:id"),
+            {"id": operation_id},
+        ).scalar() or 0)
+        _validate_operation_deletion(receipts, lots)
+
+        document_paths = [Path(row.ruta) for row in conn.execute(
+            text("SELECT ruta FROM costeo_documentos WHERE operacion_id=:id"),
+            {"id": operation_id},
+        ).fetchall() if row.ruta]
+        operation_data = _rowdict(operation)
+        _audit(
+            conn,
+            "costeo_operacion",
+            operation_id,
+            "ELIMINAR",
+            payload.get("sub", ""),
+            {
+                "referencia": operation_data.get("referencia"),
+                "estado": operation_data.get("estado"),
+                "proveedor": operation_data.get("proveedor"),
+            },
+        )
+        # Las versiones no tienen borrado en cascada; sus resultados sí.
+        conn.execute(text("DELETE FROM costeo_versiones WHERE operacion_id=:id"), {"id": operation_id})
+        conn.execute(text("DELETE FROM costeo_operaciones WHERE id=:id"), {"id": operation_id})
+
+    operation_directory = (DOCUMENT_ROOT / operation_id).resolve()
+    for document_path in document_paths:
+        try:
+            resolved_path = document_path.resolve()
+            resolved_path.relative_to(operation_directory)
+            if resolved_path.is_file():
+                resolved_path.unlink()
+        except (OSError, ValueError):
+            # No se borran rutas externas aunque haya un dato histórico inválido.
+            continue
+    try:
+        operation_directory.rmdir()
+    except OSError:
+        pass
+    return {"ok": True, "id": operation_id, "estado": operation_data.get("estado")}
 
 
 @router.get("/operations/{operation_id}/lines")

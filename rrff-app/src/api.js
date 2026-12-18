@@ -118,6 +118,12 @@ export async function fetchCosteoOperation(id) {
   return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}`, { headers: authHeaders() }), 'No fue posible cargar el costeo');
 }
 
+export async function deleteCosteoOperation(id) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}`, {
+    method: 'DELETE', headers: authHeaders(),
+  }), 'No fue posible eliminar el costeo');
+}
+
 export async function fetchCosteoLines(id, source = '') {
   const query = source ? `?source=${encodeURIComponent(source)}` : '';
   return handleResponseJson(await apiFetch(`${BASE}/costeo/operations/${id}/lines${query}`, { headers: authHeaders() }), 'No fue posible cargar las líneas del costeo');
