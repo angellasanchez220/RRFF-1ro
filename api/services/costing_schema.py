@@ -372,22 +372,53 @@ def costing_schema_migrations() -> list[str]:
         """
         INSERT INTO costeo_gasto_catalogo(id,nombre,categoria,configuracion,creado_por)
         VALUES
-          ('catalog_flete_internacional','Flete internacional','Logística','{}'::jsonb,'SYSTEM'),
-          ('catalog_seguro_internacional','Seguro internacional','Seguros','{}'::jsonb,'SYSTEM'),
-          ('catalog_seguro_carga','Seguro de carga','Seguros','{}'::jsonb,'SYSTEM'),
-          ('catalog_agencia_aduanas','Agencia de aduanas','Aduana','{}'::jsonb,'SYSTEM'),
-          ('catalog_despacho','Gastos de despacho','Aduana','{}'::jsonb,'SYSTEM'),
-          ('catalog_derechos','Derechos aduaneros','Aduana','{}'::jsonb,'SYSTEM'),
-          ('catalog_almacenamiento','Almacenamiento','Logística','{}'::jsonb,'SYSTEM'),
-          ('catalog_manipulacion','Manipulación','Logística','{}'::jsonb,'SYSTEM'),
-          ('catalog_portuarios','Gastos portuarios','Logística','{}'::jsonb,'SYSTEM'),
-          ('catalog_documentacion','Documentación','Administración','{}'::jsonb,'SYSTEM'),
-          ('catalog_desaduanamiento','Desaduanamiento','Aduana','{}'::jsonb,'SYSTEM'),
-          ('catalog_flete_nacional','Flete nacional','Logística','{}'::jsonb,'SYSTEM'),
-          ('catalog_comisiones','Comisiones','Financiero','{}'::jsonb,'SYSTEM'),
-          ('catalog_bancarios','Gastos bancarios','Financiero','{}'::jsonb,'SYSTEM'),
-          ('catalog_otros','Otros gastos','Otros','{}'::jsonb,'SYSTEM')
-        ON CONFLICT (id) DO NOTHING
+          ('catalog_flete_internacional','Flete internacional','Logística',jsonb_build_object('mode','fixed','monto',9000,'moneda','USD','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','POR_CONFIRMAR','observaciones','Referencia provisional: USD 9.000 por embarque. Confirmar contra la factura o respaldo del proveedor.'),'SYSTEM'),
+          ('catalog_seguro_internacional','Seguro internacional','Seguros',jsonb_build_object('mode','fixed','monto',2400,'moneda','USD','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','POR_CONFIRMAR','observaciones','Referencia provisional: USD 2.400 por embarque. Confirmar si corresponde a seguro o a una diferencia de flete.'),'SYSTEM'),
+          ('catalog_recargo_importacion','Recargo de importación','Importación',jsonb_build_object('mode','percentage','porcentaje',1,'moneda','USD','incorporable',true,'scope_type','operation','base_descripcion','Costo importado: FOB + flete + seguro','distribucion','VOLUMEN','estado_referencia','POR_CONFIRMAR','observaciones','Referencia provisional del costeo antiguo. Confirmar qué cubre antes de utilizarlo.'),'SYSTEM'),
+          ('catalog_seguro_carga','Seguro de carga','Seguros',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','PENDIENTE','observaciones','Utilizar solamente cuando exista póliza o factura separada y verificar que no esté incluido en Seguro internacional.'),'SYSTEM'),
+          ('catalog_agencia_aduanas','Agencia de aduanas','Aduana',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','POR_CONFIRMAR','referencia_acumulada_clp',3524143,'periodo_referencia','Enero a noviembre de 2026','observaciones','El total acumulado contable es solo referencia. Ingresar únicamente la factura asociada al embarque.'),'SYSTEM'),
+          ('catalog_despacho','Gastos de despacho','Aduana',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','POR_CONFIRMAR'),'SYSTEM'),
+          ('catalog_derechos','Derechos aduaneros / arancel','Aduana',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','PENDIENTE','observaciones','Confirmar si existe arancel o exención y adjuntar el documento de aduana.'),'SYSTEM'),
+          ('catalog_almacenamiento','Almacenamiento','Logística',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','container','distribucion','VOLUMEN','estado_referencia','PENDIENTE','observaciones','Puede aplicarse a contenedores específicos; ingresar solamente montos respaldados.'),'SYSTEM'),
+          ('catalog_manipulacion','Manipulación','Logística',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','container','distribucion','VOLUMEN','estado_referencia','PENDIENTE'),'SYSTEM'),
+          ('catalog_portuarios','Gastos portuarios y transporte puerto-bodega','Logística',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','POR_CONFIRMAR','referencia_acumulada_clp',13145531,'periodo_referencia','Enero a noviembre de 2026','observaciones','El total acumulado contable es solo referencia. Ingresar facturas de transporte, navieras y terminales del embarque.'),'SYSTEM'),
+          ('catalog_documentacion','Documentación','Administración',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','PENDIENTE'),'SYSTEM'),
+          ('catalog_desaduanamiento','Desaduanamiento','Aduana',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','PENDIENTE'),'SYSTEM'),
+          ('catalog_flete_nacional','Flete nacional','Logística',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','PENDIENTE'),'SYSTEM'),
+          ('catalog_embalaje','Embalaje','Producción',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','sku','distribucion','VOLUMEN','estado_referencia','PENDIENTE','referencia_acumulada_clp',28361540,'periodo_referencia','Enero a noviembre de 2026','observaciones','El total contable no se aplica automáticamente. Identificar embalajes directamente relacionados con el SKU o la maquila.'),'SYSTEM'),
+          ('catalog_insumos_maquila','Insumos y costos de maquila','Producción',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','sku','distribucion','VOLUMEN','estado_referencia','PENDIENTE','observaciones','Aplicar únicamente a ejecuciones confirmadas de maquila y con distribución aprobada.'),'SYSTEM'),
+          ('catalog_mermas','Mermas o pérdidas','Operación',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',false,'scope_type','sku','distribucion','VOLUMEN','estado_referencia','PENDIENTE','observaciones','No incorporar automáticamente; requiere cantidad, motivo y autorización.'),'SYSTEM'),
+          ('catalog_comisiones','Comisiones','Financiero',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',false,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','PENDIENTE'),'SYSTEM'),
+          ('catalog_bancarios','Gastos bancarios / transferencias','Financiero',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',false,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','POR_CONFIRMAR','referencia_acumulada_clp',891159,'periodo_referencia','Enero a noviembre de 2026','observaciones','El total acumulado contable es solo referencia. Ingresar únicamente cargos asociados al pago exterior de la operación.'),'SYSTEM'),
+          ('catalog_financiamiento','Intereses y costos financieros','Financiero',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',false,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','PENDIENTE','observaciones','Registrar cuando se identifique el financiamiento utilizado y su relación con la importación.'),'SYSTEM'),
+          ('catalog_otros','Otros gastos','Otros',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','PENDIENTE'),'SYSTEM')
+        ON CONFLICT (id) DO UPDATE
+        SET configuracion=EXCLUDED.configuracion, actualizado_en=NOW()
+        WHERE costeo_gasto_catalogo.configuracion='{}'::jsonb
+        """,
+        """
+        INSERT INTO costeo_gasto_plantillas(id,nombre,descripcion,items,activo,creado_por)
+        VALUES (
+          'expense_template_femaco_importacion_provisional',
+          'Importación FEMACO provisional',
+          'Conceptos levantados en diciembre de 2026. Todos son editables y deben confirmarse para cada embarque.',
+          '[
+            {"catalogo_id":"catalog_flete_internacional"},
+            {"catalogo_id":"catalog_seguro_internacional"},
+            {"catalogo_id":"catalog_recargo_importacion"},
+            {"catalogo_id":"catalog_agencia_aduanas"},
+            {"catalogo_id":"catalog_derechos"},
+            {"catalogo_id":"catalog_portuarios"},
+            {"catalogo_id":"catalog_almacenamiento"},
+            {"catalogo_id":"catalog_manipulacion"},
+            {"catalogo_id":"catalog_flete_nacional"},
+            {"catalogo_id":"catalog_bancarios"},
+            {"catalogo_id":"catalog_financiamiento"}
+          ]'::jsonb,
+          TRUE,
+          'SYSTEM'
+        )
+        ON CONFLICT (nombre) DO NOTHING
         """,
     ]
 
