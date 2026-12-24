@@ -79,7 +79,16 @@ async function handleResponseJson(res, defaultErrorMsg = 'Error en el servidor')
   }
 
   if (!res.ok) {
-    throw new Error(data?.detail || defaultErrorMsg);
+    const detail = data?.detail;
+    const messages = Array.isArray(detail) ? detail.map(entry => {
+      if (typeof entry === 'string') return entry;
+      if (typeof entry?.msg !== 'string') return '';
+      const location = Array.isArray(entry.loc) ? entry.loc.slice(1) : [];
+      const path = location.map(part => typeof part === 'number' ? `fila ${part + 1}` : part).join(' · ');
+      return path ? `${path}: ${entry.msg}` : entry.msg;
+    }).filter(Boolean).join('; ') : detail?.message || detail?.msg;
+    const message = typeof detail === 'string' ? detail : messages;
+    throw new Error(typeof message === 'string' && message.trim() ? message : defaultErrorMsg);
   }
   return data;
 }

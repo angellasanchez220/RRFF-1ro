@@ -171,7 +171,36 @@ function NewCosting({ onDone, resumeId = '' }) {
   async function applyCorrections(id, storedLines, sourceLines, fields) { const byRow = new Map(storedLines.map(line => [Number(line.fila_origen), line])); for (const line of sourceLines) { const stored = line.id ? { id: line.id } : byRow.get(Number(line.source_row)); if (!stored) continue; for (const [uiField, apiField] of fields) { if (String(line[uiField] ?? '') !== String(line._saved?.[uiField] ?? '')) await correctCosteoLine(id, stored.id, apiField, line[uiField] === '' ? null : String(line[uiField])); } } }
   async function saveDocuments() { if (invalidLines.length || invalidInvoice.length) return setError('Corrige todos los datos inválidos antes de continuar.'); setBusy(true); setError(''); try { let id = operationId; const plFields = [['quantity','cantidad'],['boxes','cajas'],['volume_total','volumen_total']]; const invoiceFields = [['quantity','cantidad'],['unit_price','precio_unitario'],['total_value','valor_total']]; if (!id) { const metadata = { ...(preview?.packing_list?.metadata || {}), ...(preview?.invoice?.metadata || {}) }; const created = await createCosteoOperation({ proveedor: supplier || metadata.supplier || '', referencia: reference || metadata.pi || invoice.name, moneda_compra: 'USD', pi_referencias: metadata.pi ? [metadata.pi] : [] }); id = created.id; setOperationId(id); const plUpload = await uploadCosteoDocument(id, 'PL', pl, preview.suggested.pl_block_id); const invUpload = await uploadCosteoDocument(id, 'INVOICE', invoice, preview.suggested.invoice_block_id); setDocuments([{ id: plUpload.id, tipo: 'PL', nombre_original: pl.name }, { id: invUpload.id, tipo: 'INVOICE', nombre_original: invoice.name }]); await applyCorrections(id, plUpload.imported_lines || [], reviewLines, plFields); await applyCorrections(id, invUpload.imported_lines || [], invoiceLines, invoiceFields); } else { await applyCorrections(id, reviewLines, reviewLines, plFields); await applyCorrections(id, invoiceLines, invoiceLines, invoiceFields); } const stored = await fetchCosteoLines(id); const storedPl = stored.filter(row => row.tipo_fuente === 'PL').map(normalizeStoredLine); const storedInvoice = stored.filter(row => row.tipo_fuente === 'INVOICE').map(normalizeStoredLine); setReviewLines(storedPl); setInvoiceLines(storedInvoice); const storedTotal = storedInvoice.reduce((sum, row) => sum + parseLocaleNumber(row.total_value || parseLocaleNumber(row.unit_price) * parseLocaleNumber(row.quantity)), 0); if (!payments.length || (payments.length === 1 && Number(payments[0].porcentaje) === 100 && !payments[0].id)) setPayments(defaultSupplierPayments(storedTotal)); setCalculation(null); setStep(2);
   } catch (e) { setError(e.message); } finally { setBusy(false); } }
-  async function savePayments() { setBusy(true); setError(''); try { const prepared = []; for (const row of payments) { let documentId = row.documento_id || null; if (row.respaldo) documentId = (await uploadCosteoDocument(operationId, 'RESPALDO_PAGO', row.respaldo)).id; prepared.push({ ...row, monto_usd: parseLocaleNumber(row.monto_usd || 0), tipo_cambio: parseLocaleNumber(row.tipo_cambio || 0) || null, monto_clp: parseLocaleNumber(row.monto_clp || 0) || null, porcentaje: parseLocaleNumber(row.porcentaje || 0) || null, documento_id: documentId }); } await saveCosteoPayments(operationId, prepared); setCalculation(null); setStep(3); } catch (e) { setError(e.message); } finally { setBusy(false); } }
+  async function savePayments() {
+    setBusy(true);
+    setError('');
+    try {
+      const prepared = [];
+      for (const row of payments) {
+        let documentId = row.documento_id || null;
+        if (row.respaldo) {
+          documentId = (await uploadCosteoDocument(operationId, 'RESPALDO_PAGO', row.respaldo)).id;
+        }
+        prepared.push({
+          id: row.id,
+          fecha: row.fecha || null,
+          monto_usd: parseLocaleNumber(row.monto_usd || 0),
+          tipo_cambio: parseLocaleNumber(row.tipo_cambio || 0) || null,
+          porcentaje: parseLocaleNumber(row.porcentaje || 0) || null,
+          es_estimacion: Boolean(row.es_estimacion),
+          observaciones: row.observaciones || '',
+          documento_id: documentId,
+        });
+      }
+      await saveCosteoPayments(operationId, prepared);
+      setCalculation(null);
+      setStep(3);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
   async function calculate() { setBusy(true); setError(''); try { const prepared = []; for (const row of expenses.filter(item => item.enabled)) { let catalogId = row.catalogo_id || null; if (row.save_to_catalog && !catalogId) { const created = await createExpenseCatalogItem({ nombre: row.nombre, categoria: row.categoria, activo: true, configuracion: { mode: row.mode, moneda: row.moneda, incorporable: row.incorporable, scope_type: row.scope_type } }); catalogId = created.id; } let documentId = row.documento_id || null; if (row.respaldo) documentId = (await uploadCosteoDocument(operationId, 'RESPALDO_GASTO', row.respaldo)).id; const scope = row.scope_type === 'container' ? { type: 'container', containers: row.scope_values } : row.scope_type === 'sku' ? { type: 'sku', skus: row.scope_values } : row.scope_type === 'pl' ? { type: 'pl', document_ids: row.scope_values } : { type: 'operation' }; prepared.push({ ...row, catalogo_id: catalogId, monto: row.mode === 'fixed' ? parseLocaleNumber(row.monto || 0) : 0, porcentaje: row.mode === 'percentage' ? parseLocaleNumber(row.porcentaje || 0) : 0, base_porcentaje: row.mode === 'percentage' ? parseLocaleNumber(row.base_porcentaje || 0) : 0, tipo_cambio: parseLocaleNumber(row.tipo_cambio || 0) || null, alcance: scope, documento_id: documentId }); } await saveCosteoExpenses(operationId, prepared); setCalculation(await calculateCosteo(operationId)); setStep(4); } catch (e) { setError(e.message); } finally { setBusy(false); } }
   async function close(status) { setBusy(true); try { await closeCosteo(operationId, status); onDone(); } catch (e) { setError(e.message); } finally { setBusy(false); } }
   return <section className="cost-wizard">
@@ -197,7 +226,19 @@ function Payments({ rows, setRows, invoiceTotal, effectiveRate, onBack, onNext, 
   const paidClp = rows.reduce((sum, row) => sum + (parseLocaleNumber(row.monto_clp || 0) || parseLocaleNumber(row.monto_usd || 0) * parseLocaleNumber(row.tipo_cambio || 0)), 0);
   const pending = Math.max(invoiceTotal - paidUsd, 0); const excess = Math.max(paidUsd - invoiceTotal, 0);
   const balanced = invoiceTotal > 0 && Math.abs(invoiceTotal - paidUsd) <= .01;
-  const edit = (index, field, value) => { onDirty(); setRows(list => list.map((row, i) => { if (i !== index) return row; const next = { ...row, [field]: value }; if (field === 'porcentaje') next.monto_usd = invoiceTotal * parseLocaleNumber(value || 0) / 100; if (field === 'monto_usd') next.porcentaje = invoiceTotal ? parseLocaleNumber(value || 0) / invoiceTotal * 100 : ''; if (field === 'tipo_cambio' || field === 'monto_usd') next.monto_clp = parseLocaleNumber(next.monto_usd || 0) * parseLocaleNumber(next.tipo_cambio || 0); return next; })); };
+  const edit = (index, field, value) => {
+    onDirty();
+    setRows(list => list.map((row, i) => {
+      if (i !== index) return row;
+      const next = { ...row, [field]: value };
+      if (field === 'porcentaje') next.monto_usd = invoiceTotal * parseLocaleNumber(value || 0) / 100;
+      if (field === 'monto_usd') next.porcentaje = invoiceTotal ? parseLocaleNumber(value || 0) / invoiceTotal * 100 : '';
+      if (['tipo_cambio', 'monto_usd', 'porcentaje'].includes(field)) {
+        next.monto_clp = parseLocaleNumber(next.monto_usd || 0) * parseLocaleNumber(next.tipo_cambio || 0);
+      }
+      return next;
+    }));
+  };
   const add = () => { const remainingPercentage = invoiceTotal ? Math.max(0, (invoiceTotal - paidUsd) / invoiceTotal * 100) : ''; setRows(list => [...list, emptyPayment(remainingPercentage, invoiceTotal)]); onDirty(); };
   return <><div className="cost-step-title"><span>3</span><div><h2>Pagos y tipo de cambio</h2><p>El monto se calcula desde el porcentaje del Invoice. El tipo de cambio efectivo se pondera por los USD de cada pago.</p></div></div>
     <div className="cost-payment-summary"><Metric label="Total Invoice" value={usd(invoiceTotal)} /><Metric label="Pagos asignados" value={usd(paidUsd)} /><Metric label="Participación pagada" value={invoiceTotal ? `${number.format(paidUsd / invoiceTotal * 100)}%` : 'No disponible'} /><Metric label="Saldo pendiente" value={usd(pending)} /><Metric label="Exceso" value={usd(excess)} /><Metric label="Total pagado" value={money.format(paidClp)} /><Metric label="Tipo de cambio efectivo" value={exchangeRate(effectiveRate)} /></div>
