@@ -65,6 +65,50 @@ def test_mandatory_volumetric_example_allocates_exactly_one_hundred_percent():
     assert result["allocated_total_clp"] == Decimal("1000.00")
 
 
+def test_femaco_real_combines_fob_pl_volume_and_invoice_purchase_value():
+    # Dos productos con proporciones opuestas de volumen y FOB permiten
+    # detectar si alguna de las dos fuentes se distribuye con la base errónea.
+    result = calculate_costs(
+        [
+            {"id": "a", "document_id": "pl-1", "sku": "A", "quantity": 10,
+             "volume_total": 3, "total_value": 12},
+            {"id": "b", "document_id": "pl-1", "sku": "B", "quantity": 10,
+             "volume_total": 1, "total_value": 36},
+        ],
+        [
+            {"id": "pl", "name": "Traer desde China", "amount": 40,
+             "currency": "USD", "scope": {"document_ids": ["pl-1"],
+             "allocation_basis": "VOLUME", "source_document": "PL"}},
+            {"id": "invoice", "name": "Desaduanar", "amount": 400,
+             "currency": "CLP", "scope": {"allocation_basis": "PURCHASE_VALUE",
+             "source_document": "INVOICE"}},
+        ],
+        Decimal("997.5"),
+    )
+    rows = {row["sku"]: row for row in result["results"]}
+    assert rows["A"]["base_unit_cost_clp"] == Decimal("1197")
+    assert rows["A"]["expense_allocations"]["pl"] == Decimal("29925.00")
+    assert rows["A"]["expense_allocations"]["invoice"] == Decimal("100.00")
+    assert rows["A"]["final_unit_cost_clp"] == Decimal("4199.50")
+    assert rows["B"]["expense_allocations"]["invoice"] == Decimal("300.00")
+    assert result["pending_allocation_clp"] == 0
+    assert result["expenses"]["invoice"]["source_document"] == "INVOICE"
+
+
+def test_manual_costeo_still_uses_volume_by_default():
+    result = calculate_costs(
+        [
+            {"id": "a", "sku": "A", "quantity": 1, "volume_total": 3, "total_value": 1},
+            {"id": "b", "sku": "B", "quantity": 1, "volume_total": 1, "total_value": 3},
+        ],
+        [{"id": "common", "name": "Gasto común", "amount": 400, "currency": "CLP"}],
+        1,
+    )
+    rows = {row["sku"]: row for row in result["results"]}
+    assert rows["A"]["expense_allocations"]["common"] == Decimal("300.00")
+    assert rows["B"]["expense_allocations"]["common"] == Decimal("100.00")
+
+
 def test_container_scope_only_allocates_to_eligible_lines():
     result = calculate_costs(
         [

@@ -25,6 +25,7 @@ from api.routes.auth import require_authenticated, require_permission
 from api.services.costing_engine import (
     calculate_costs,
     inventory_valuation,
+    inspect_costing_profile,
     inspect_workbook,
     line_validation_issues,
     normalize_costing_line,
@@ -114,6 +115,8 @@ class PaymentInput(BaseModel):
     monto_usd: Decimal = Decimal("0")
     porcentaje: Decimal | None = None
     tipo_cambio: Decimal | None = None
+    tipo_cambio_base: Decimal | None = None
+    factor_margen: Decimal | None = None
     monto_clp: Decimal | None = None
     es_estimacion: bool = False
     observaciones: str = ""
@@ -238,11 +241,16 @@ async def preview_documents(
     pl_content, invoice_content = await packing_list.read(), await invoice.read()
     pl = inspect_workbook(pl_content, packing_list.filename or "packing-list.xlsx", "PL")
     inv = inspect_workbook(invoice_content, invoice.filename or "invoice.xlsx", "INVOICE")
+    pl_profile = inspect_costing_profile(pl_content, packing_list.filename or "packing-list.xlsx", "PL")
+    inv_profile = inspect_costing_profile(invoice_content, invoice.filename or "invoice.xlsx", "INVOICE")
     pl_block, invoice_block = select_block(pl), select_block(inv)
     return {"packing_list": pl, "invoice": inv,
             "suggested": {"pl_block_id": pl_block["id"], "invoice_block_id": invoice_block["id"]},
             "validation_issues": pl_block.get("validation_issues", []) + invoice_block.get("validation_issues", []),
-            "discrepancies": reconcile_documents(pl_block["lines"], invoice_block["lines"])}
+            "discrepancies": reconcile_documents(pl_block["lines"], invoice_block["lines"]),
+            "femaco_real": {"exchange_hint": pl_profile["exchange_hint"] or inv_profile["exchange_hint"],
+                            "expenses": pl_profile["expenses"] + inv_profile["expenses"],
+                            "purchase_basis": "FOB: líneas del Invoice; el total CIF no se suma de nuevo"}}
 
 
 @router.post("/operations")
@@ -603,6 +611,15 @@ def save_payments(operation_id: str, payments: list[PaymentInput], payload: dict
                 values["monto_usd"] = amount or derived
             elif amount > 0 and invoice_total > 0:
                 values["porcentaje"] = amount / invoice_total * Decimal("100")
+            base_rate = values["tipo_cambio_base"]
+            if base_rate is not None:
+                if base_rate <= 0 or values["factor_margen"] not in (None, Decimal("1.05")):
+                    raise HTTPException(409, "El dólar base debe ser positivo y el factor de Costeo FEMACO real es 1,05")
+                values["factor_margen"] = Decimal("1.05")
+                expected_rate = base_rate * values["factor_margen"]
+                if values["tipo_cambio"] and abs(values["tipo_cambio"] - expected_rate) > Decimal("0.000001"):
+                    raise HTTPException(409, "El dólar de costeo no coincide con dólar base × 1,05")
+                values["tipo_cambio"] = expected_rate
             rate, clp = values["tipo_cambio"], values["monto_clp"]
             if rate and clp and abs(Decimal(str(clp)) - Decimal(str(values["monto_usd"])) * Decimal(str(rate))) > Decimal("1"):
                 raise HTTPException(409, "El monto CLP no coincide con USD × tipo de cambio")
@@ -616,9 +633,9 @@ def save_payments(operation_id: str, payments: list[PaymentInput], payload: dict
         conn.execute(text("DELETE FROM costeo_pagos WHERE operacion_id=:op"), {"op": operation_id})
         for values in normalized_payments:
             conn.execute(text("""
-                INSERT INTO costeo_pagos(id,operacion_id,fecha,monto_usd,porcentaje,tipo_cambio,monto_clp,es_estimacion,observaciones,documento_id,creado_por)
-                VALUES (:id,:op,:date,:usd,:percent,:rate,:clp,:estimate,:notes,:document,:user)
-            """), {"id": values["id"] or _id("pay"), "op": operation_id, "date": values["fecha"], "usd": values["monto_usd"], "percent": values["porcentaje"], "rate": values["tipo_cambio"], "clp": values["monto_clp"], "estimate": values["es_estimacion"], "notes": values["observaciones"], "document": values["documento_id"], "user": user})
+                INSERT INTO costeo_pagos(id,operacion_id,fecha,monto_usd,porcentaje,tipo_cambio,tipo_cambio_base,factor_margen,monto_clp,es_estimacion,observaciones,documento_id,creado_por)
+                VALUES (:id,:op,:date,:usd,:percent,:rate,:base_rate,:factor,:clp,:estimate,:notes,:document,:user)
+            """), {"id": values["id"] or _id("pay"), "op": operation_id, "date": values["fecha"], "usd": values["monto_usd"], "percent": values["porcentaje"], "rate": values["tipo_cambio"], "base_rate": values["tipo_cambio_base"], "factor": values["factor_margen"], "clp": values["monto_clp"], "estimate": values["es_estimacion"], "notes": values["observaciones"], "document": values["documento_id"], "user": user})
         _audit(conn, "OPERACION", operation_id, "MODIFICAR_PAGOS", user, {"cantidad": len(payments)})
     summary = payment_reconciliation(invoice_total, normalized_payments)
     return {"ok": True, **summary}
@@ -858,15 +875,15 @@ def _build_operation_workbook(calculation: dict, details: dict) -> Workbook:
     ws.append(["Resumen financiero de la importación", None])
     for label, value in summary_rows: ws.append([label, value])
     payments_sheet = wb.create_sheet("Pagos")
-    payments_sheet.append(["Fecha", "Participación (%)", "Monto asignado (USD)", "Tipo de cambio (CLP/USD)", "Equivalente (CLP)", "Estimado", "Observaciones", "Documento de respaldo"])
+    payments_sheet.append(["Fecha", "Participación (%)", "Monto asignado (USD)", "Dólar base (CLP/USD)", "Factor de costeo", "Tipo de cambio (CLP/USD)", "Equivalente (CLP)", "Estimado", "Observaciones", "Documento de respaldo"])
     for row in details["payments"]:
-        payments_sheet.append([row.get("fecha"), row.get("porcentaje"), row.get("monto_usd"), row.get("tipo_cambio"), row.get("monto_clp"), row.get("es_estimacion"), row.get("observaciones"), row.get("documento_id")])
+        payments_sheet.append([row.get("fecha"), row.get("porcentaje"), row.get("monto_usd"), row.get("tipo_cambio_base"), row.get("factor_margen"), row.get("tipo_cambio"), row.get("monto_clp"), row.get("es_estimacion"), row.get("observaciones"), row.get("documento_id")])
     expenses_sheet = wb.create_sheet("Gastos")
-    expenses_sheet.append(["Concepto", "Categoría", "Monto fijo", "Porcentaje (%)", "Base del porcentaje", "Moneda", "Tipo de cambio (CLP/USD)", "Alcance", "Incorporable", "Equivalente (CLP)", "Observaciones", "Documento de respaldo"])
+    expenses_sheet.append(["Concepto", "Categoría", "Monto fijo", "Porcentaje (%)", "Base del porcentaje", "Moneda", "Tipo de cambio (CLP/USD)", "Documento de origen", "Distribución", "Alcance", "Incorporable", "Equivalente (CLP)", "Observaciones", "Documento de respaldo"])
     expense_calculation = calculation["expenses"]
     for row in details["expenses"]:
         item = expense_calculation.get(row["id"], {})
-        expenses_sheet.append([row.get("nombre"), row.get("categoria"), row.get("monto"), row.get("porcentaje"), row.get("base_porcentaje"), row.get("moneda"), row.get("tipo_cambio"), _json(row.get("alcance") or {}), row.get("incorporable"), item.get("total_clp"), row.get("observaciones"), row.get("documento_id")])
+        expenses_sheet.append([row.get("nombre"), row.get("categoria"), row.get("monto"), row.get("porcentaje"), row.get("base_porcentaje"), row.get("moneda"), row.get("tipo_cambio"), (row.get("alcance") or {}).get("source_document"), (row.get("alcance") or {}).get("allocation_basis", "VOLUME"), _json(row.get("alcance") or {}), row.get("incorporable"), item.get("total_clp"), row.get("observaciones"), row.get("documento_id")])
     discrepancy_sheet = wb.create_sheet("Discrepancias")
     discrepancy_sheet.append(["SKU", "Tipo", "Bloqueante", "Resuelta", "Detalle"])
     for row in details["discrepancies"]: discrepancy_sheet.append([row.get("sku"), row.get("tipo"), row.get("bloqueante"), row.get("resuelta"), _json(row.get("detalle") or {})])

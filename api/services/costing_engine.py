@@ -351,6 +351,95 @@ def _extract_document_metadata(workbook) -> dict:
     return metadata
 
 
+# Estos encabezados identifican gastos añadidos al documento comercial. Las
+# columnas de subtotal/costo unitario quedan fuera deliberadamente: volver a
+# importarlas duplicaría importes ya recogidos de las líneas anteriores.
+PROFILE_EXPENSE_HEADERS = {
+    "PL": {
+        "seguro": ("catalog_seguro_internacional", "Seguro internacional", "USD"),
+        "flete internacional": ("catalog_flete_internacional", "Flete internacional", "USD"),
+        "flete nacional": ("catalog_flete_nacional", "Flete nacional", "USD"),
+        "segurointerno": ("catalog_seguro_carga", "Seguro interno", "USD"),
+        "seguro interno": ("catalog_seguro_carga", "Seguro interno", "USD"),
+    },
+    "INVOICE": {
+        "agencia": ("catalog_agencia_aduanas", "Agencia de aduanas", "CLP"),
+        "gasto despacho": ("catalog_despacho", "Gastos de despacho", "CLP"),
+        "almacen agencia": ("catalog_almacenamiento", "Almacenamiento agencia", "CLP"),
+        "otros gastos": ("catalog_otros", "Otros gastos", "CLP"),
+        "seguir carga": ("catalog_seguimiento_carga", "Seguimiento de carga", "CLP"),
+    },
+}
+
+
+def _profile_exchange_hint(formula_sheet, value_sheet) -> dict | None:
+    """Reconoce la terna dólar base, factor y dólar de costeo, sin fijar columnas."""
+    for row in range(1, min(formula_sheet.max_row, 8) + 1):
+        for col in range(1, min(formula_sheet.max_column - 1, 40) + 1):
+            base, _ = _safe_formula_value(formula_sheet, value_sheet, row, col)
+            factor, _ = _safe_formula_value(formula_sheet, value_sheet, row, col + 1)
+            adjusted, _ = _safe_formula_value(formula_sheet, value_sheet, row, col + 2)
+            base, factor, adjusted = optional_decimal(base), optional_decimal(factor), optional_decimal(adjusted)
+            if (base is not None and base > 100 and factor == Decimal("1.05")
+                    and adjusted is not None and abs(base * factor - adjusted) <= Decimal("0.01")):
+                return {"base_rate": base, "factor": factor, "costing_rate": adjusted,
+                        "source_sheet": formula_sheet.title,
+                        "source_cells": [formula_sheet.cell(row, c).coordinate for c in (col, col + 1, col + 2)]}
+    return None
+
+
+def _profile_expense_hints(formula_sheet, value_sheet, document_type: str) -> list[dict]:
+    """Lee únicamente importes documentales de una fila de gastos identificada."""
+    aliases = PROFILE_EXPENSE_HEADERS.get(document_type.upper(), {})
+    hints = []
+    for header_row, mapping in _find_header_rows(formula_sheet):
+        commercial_end = max(mapping.values())
+        for col in range(commercial_end + 1, min(formula_sheet.max_column, 40) + 1):
+            label = normalize_header(_merged_value(formula_sheet, header_row, col))
+            definition = aliases.get(label)
+            if not definition:
+                continue
+            amount_row = header_row - 1
+            amount, value_source = _safe_formula_value(formula_sheet, value_sheet, amount_row, col)
+            amount = optional_decimal(amount)
+            if amount is None or amount <= 0:
+                continue
+            catalog_id, name, currency = definition
+            raw = formula_sheet.cell(amount_row, col).value
+            hint = {"catalogo_id": catalog_id, "nombre": name, "monto": amount,
+                    "moneda": currency, "document_type": document_type.upper(),
+                    "source_sheet": formula_sheet.title,
+                    "source_cell": formula_sheet.cell(amount_row, col).coordinate,
+                    "source_header_cell": formula_sheet.cell(header_row, col).coordinate,
+                    "value_source": value_source, "original_formula": raw if isinstance(raw, str) and raw.startswith("=") else None,
+                    "needs_review": False}
+            if document_type.upper() == "PL" and hint["original_formula"]:
+                # En el perfil FEMACO real, el PL expresa ciertos gastos en
+                # USD después de dividir un CLP de origen por el dólar base.
+                # Se conserva esa conversión y se aplica luego el 1,05 al
+                # dólar de costeo, tal como solicitó la usuaria.
+                match = re.fullmatch(r"=\s*([0-9]+(?:[.,][0-9]+)?)\s*/\s*\$?[A-Z]{1,3}\$?\d+\s*", raw, re.I)
+                if match:
+                    hint["monto_origen_clp"] = optional_decimal(match.group(1))
+                elif label in {"flete nacional", "seguro interno", "segurointerno"}:
+                    hint["needs_review"] = True
+            hints.append(hint)
+    return hints
+
+
+def inspect_costing_profile(content: bytes, filename: str, document_type: str) -> dict:
+    """Propone gastos y dólar de referencia sin modificar los Excel originales."""
+    formulas = load_workbook(io.BytesIO(content), data_only=False, read_only=False)
+    values = load_workbook(io.BytesIO(content), data_only=True, read_only=False)
+    expenses = []
+    exchange = None
+    for sheet in formulas.worksheets:
+        value_sheet = values[sheet.title]
+        exchange = exchange or _profile_exchange_hint(sheet, value_sheet)
+        expenses.extend({**hint, "filename": filename} for hint in _profile_expense_hints(sheet, value_sheet, document_type))
+    return {"filename": filename, "exchange_hint": exchange, "expenses": expenses}
+
+
 def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
     """Detecta bloques comerciales sin sumar bloques detalle y consolidado."""
     formula_wb = load_workbook(io.BytesIO(content), data_only=False, read_only=False)
@@ -610,7 +699,7 @@ def _allocate_money(total: Decimal, weights: list[tuple[str, Decimal]]) -> dict[
     if total == 0:
         return {key: ZERO for key, _ in weights}
     if denominator <= 0:
-        raise ValueError("No existe volumen elegible para distribuir el gasto")
+        raise ValueError("No existe una base elegible para distribuir el gasto")
     raw = {key: total * weight / denominator for key, weight in positive}
     allocated = {key: value.quantize(MONEY, rounding=ROUND_DOWN) for key, value in raw.items()}
     cents = int(((total - sum(allocated.values(), ZERO)) / MONEY).to_integral_value())
@@ -671,7 +760,8 @@ def calculate_costs(lines: list[dict], expenses: list[dict], exchange_rate: Any)
                 raise ValueError(f"{expense.get('name') or expense_id}: falta un tipo de cambio válido para {currency}")
         total_clp = amount * expense_rate
         if not expense.get("capitalizable", True):
-            expense_totals[expense_id] = {"name": expense.get("name"), "total_clp": total_clp, "allocated_clp": ZERO, "capitalizable": False}
+            expense_totals[expense_id] = {"name": expense.get("name"), "total_clp": total_clp, "allocated_clp": ZERO, "capitalizable": False,
+                                          "source_document": (expense.get("scope") or {}).get("source_document")}
             continue
         scope = expense.get("scope") or {}
         containers = {str(x) for x in scope.get("containers", [])}
@@ -679,11 +769,16 @@ def calculate_costs(lines: list[dict], expenses: list[dict], exchange_rate: Any)
         line_ids = {str(x) for x in scope.get("line_ids", [])}
         document_ids = {str(x) for x in scope.get("document_ids", [])}
         eligible = [line for line in normalized if (not containers or str(line.get("container")) in containers) and (not skus or str(line.get("sku")) in skus) and (not line_ids or line["id"] in line_ids) and (not document_ids or str(line.get("document_id")) in document_ids)]
-        allocation = _allocate_money(total_clp, [(line["id"], line["volume_total"]) for line in eligible])
+        allocation_basis = str(scope.get("allocation_basis") or "VOLUME").upper()
+        if allocation_basis not in {"VOLUME", "PURCHASE_VALUE"}:
+            raise ValueError(f"{expense.get('name') or expense_id}: base de distribución no válida")
+        weight_field = "base_total_clp" if allocation_basis == "PURCHASE_VALUE" else "volume_total"
+        allocation = _allocate_money(total_clp, [(line["id"], line[weight_field]) for line in eligible])
         for line in normalized:
             line["expense_allocations"][expense_id] = allocation.get(line["id"], ZERO)
         allocated_total = sum(allocation.values(), ZERO)
-        expense_totals[expense_id] = {"name": expense.get("name"), "total_clp": total_clp.quantize(MONEY), "allocated_clp": allocated_total, "capitalizable": True}
+        expense_totals[expense_id] = {"name": expense.get("name"), "total_clp": total_clp.quantize(MONEY), "allocated_clp": allocated_total, "capitalizable": True,
+                                      "allocation_basis": allocation_basis, "source_document": scope.get("source_document")}
 
     by_sku = defaultdict(lambda: {"quantity": ZERO, "boxes": ZERO, "volume_total": ZERO,
                                   "total_value_usd": ZERO, "base_total_clp": ZERO,

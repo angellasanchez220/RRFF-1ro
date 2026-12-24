@@ -369,6 +369,8 @@ def costing_schema_migrations() -> list[str]:
         """,
         "CREATE INDEX IF NOT EXISTS idx_costeo_auditoria_entidad ON costeo_auditoria(entidad, entidad_id, creado_en DESC)",
         "ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS costeo_habilitado BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE costeo_pagos ADD COLUMN IF NOT EXISTS tipo_cambio_base NUMERIC(24,8)",
+        "ALTER TABLE costeo_pagos ADD COLUMN IF NOT EXISTS factor_margen NUMERIC(12,8)",
         """
         INSERT INTO costeo_gasto_catalogo(id,nombre,categoria,configuracion,creado_por)
         VALUES
@@ -382,6 +384,7 @@ def costing_schema_migrations() -> list[str]:
           ('catalog_almacenamiento','Almacenamiento','Logística',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','container','distribucion','VOLUMEN','estado_referencia','PENDIENTE','observaciones','Puede aplicarse a contenedores específicos; ingresar solamente montos respaldados.'),'SYSTEM'),
           ('catalog_manipulacion','Manipulación','Logística',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','container','distribucion','VOLUMEN','estado_referencia','PENDIENTE'),'SYSTEM'),
           ('catalog_portuarios','Gastos portuarios y transporte puerto-bodega','Logística',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','POR_CONFIRMAR','referencia_acumulada_clp',13145531,'periodo_referencia','Enero a noviembre de 2026','observaciones','El total acumulado contable es solo referencia. Ingresar facturas de transporte, navieras y terminales del embarque.'),'SYSTEM'),
+          ('catalog_seguimiento_carga','Seguimiento de carga','Logística',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','estado_referencia','PENDIENTE','observaciones','Concepto observado como Seguir Carga en el Invoice. Confirmar su respaldo antes de cerrar el costeo.'),'SYSTEM'),
           ('catalog_documentacion','Documentación','Administración',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','PENDIENTE'),'SYSTEM'),
           ('catalog_desaduanamiento','Desaduanamiento','Aduana',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','PENDIENTE'),'SYSTEM'),
           ('catalog_flete_nacional','Flete nacional','Logística',jsonb_build_object('mode','fixed','moneda','CLP','incorporable',true,'scope_type','operation','distribucion','VOLUMEN','estado_referencia','PENDIENTE'),'SYSTEM'),
@@ -414,6 +417,28 @@ def costing_schema_migrations() -> list[str]:
             {"catalogo_id":"catalog_flete_nacional"},
             {"catalogo_id":"catalog_bancarios"},
             {"catalogo_id":"catalog_financiamiento"}
+          ]'::jsonb,
+          TRUE,
+          'SYSTEM'
+        )
+        ON CONFLICT (nombre) DO NOTHING
+        """,
+        """
+        INSERT INTO costeo_gasto_plantillas(id,nombre,descripcion,items,activo,creado_por)
+        VALUES (
+          'expense_template_femaco_real',
+          'Costeo FEMACO real',
+          'Propone los gastos detectados en el PL y el Invoice. El dólar de costeo usa el dólar base por 1,05; los importes se revisan por operación.',
+          '[
+            {"catalogo_id":"catalog_seguro_internacional"},
+            {"catalogo_id":"catalog_flete_internacional"},
+            {"catalogo_id":"catalog_flete_nacional"},
+            {"catalogo_id":"catalog_seguro_carga"},
+            {"catalogo_id":"catalog_agencia_aduanas"},
+            {"catalogo_id":"catalog_despacho"},
+            {"catalogo_id":"catalog_almacenamiento"},
+            {"catalogo_id":"catalog_otros"},
+            {"catalogo_id":"catalog_seguimiento_carga"}
           ]'::jsonb,
           TRUE,
           'SYSTEM'
