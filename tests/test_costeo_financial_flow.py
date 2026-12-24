@@ -1,13 +1,18 @@
 import io
 import os
+from contextlib import contextmanager
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from openpyxl import load_workbook
 
 os.environ.setdefault("DB_PASS", "test-only")
 
 from fastapi import HTTPException
+from sqlalchemy import create_engine, text
 
+from api.routes import costeo
 from api.routes.costeo import _build_operation_workbook, _operation_deletion_impact, _validate_definitive_closure
 from api.routes.upload import _columna_maestra, _parsear_numero_maestra
 from api.services.costing_schema import costing_schema_migrations
@@ -19,6 +24,56 @@ def test_costeo_deletion_reports_inventory_impact_without_blocking():
         "lotes_eliminados": 4,
         "lotes_con_consumo": 1,
     }
+
+
+def test_delete_definitive_costeo_reads_and_removes_stored_document(monkeypatch, tmp_path):
+    operation_id = "cost_duplicate"
+    document = tmp_path / operation_id / "invoice.xlsx"
+    document.parent.mkdir()
+    document.write_bytes(b"document fixture")
+
+    # Check the document query against the storage column in the schema.
+    # The rest of the transaction uses PostgreSQL-specific SQL.
+    document_db = create_engine("sqlite://")
+    connection = Mock()
+    with document_db.begin() as documents:
+        documents.execute(text(
+            "CREATE TABLE costeo_documentos (operacion_id TEXT, ruta_almacenamiento TEXT NOT NULL)"
+        ))
+        documents.execute(text(
+            "INSERT INTO costeo_documentos VALUES (:id, :path)"
+        ), {"id": operation_id, "path": str(document)})
+
+        def execute(statement, parameters):
+            query = str(statement).strip()
+            if "FROM costeo_documentos" in query:
+                return documents.execute(statement, parameters)
+            if query.endswith("FOR UPDATE"):
+                return Mock(fetchone=Mock(return_value=SimpleNamespace(
+                    _mapping={"estado": "DEFINITIVO", "referencia": "19CL09053B"},
+                )))
+            if query.startswith("SELECT COUNT(*)"):
+                return Mock(scalar=Mock(return_value=0))
+            return Mock(fetchall=Mock(return_value=[]))
+
+        @contextmanager
+        def transaction():
+            yield connection
+            assert document.is_file()
+
+        connection.execute.side_effect = execute
+        monkeypatch.setattr(costeo, "engine", SimpleNamespace(begin=transaction))
+        monkeypatch.setattr(costeo, "DOCUMENT_ROOT", tmp_path)
+
+        result = costeo.delete_operation(operation_id, {"sub": "test-user"})
+
+    assert result["ok"] is True
+    assert result["estado"] == "DEFINITIVO"
+    assert not document.exists()
+    assert any(
+        str(call.args[0]).startswith("DELETE FROM costeo_operaciones")
+        for call in connection.execute.call_args_list
+    )
 
 
 def test_provisional_femaco_expense_defaults_are_seeded_without_overwriting_user_configuration():

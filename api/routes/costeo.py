@@ -398,10 +398,11 @@ def delete_operation(operation_id: str, payload: dict = Depends(require_permissi
         ).scalar() or 0)
         impact = _operation_deletion_impact(receipts, lots, consumed_lots)
 
-        document_paths = [Path(row.ruta) for row in conn.execute(
-            text("SELECT ruta FROM costeo_documentos WHERE operacion_id=:id"),
+        stored_paths = conn.execute(
+            text("SELECT ruta_almacenamiento FROM costeo_documentos WHERE operacion_id=:id"),
             {"id": operation_id},
-        ).fetchall() if row.ruta]
+        ).scalars()
+        document_paths = [Path(path) for path in stored_paths]
         operation_data = _rowdict(operation)
         _audit(
             conn,
