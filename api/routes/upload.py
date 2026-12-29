@@ -229,6 +229,10 @@ async def upload_maestro(
     sub["es_nuevo"]     = sub["sku"].apply(lambda x: x in ("", "nan", "None"))
     sub = sub[sub["codigo_femaco"].notna() & (sub["codigo_femaco"] != "") & (sub["codigo_femaco"] != "nan")]
     sub = sub.reset_index(drop=True)
+    real_codes_in_upload = {
+        code.upper() for code, sku in zip(sub["codigo_femaco"], sub["sku"])
+        if sku not in ("", "nan", "None") and sku.upper() != code.upper()
+    }
 
     from api.db import engine
     updated = inserted = 0
@@ -286,6 +290,16 @@ async def upload_maestro(
                         continue
 
                 if row["codigo_femaco"]:
+                    # Una fila sin SKU no debe crear un segundo producto si el
+                    # código FEMACO ya está asociado a un SKU real en la maestra.
+                    if not sku_val and row["codigo_femaco"].upper() in real_codes_in_upload:
+                        continue
+                    if not sku_val and conn.execute(text("""
+                        SELECT 1 FROM dim_productos
+                        WHERE UPPER(TRIM(codigo_femaco))=:code
+                          AND UPPER(TRIM(sku))<>:code LIMIT 1
+                    """), {"code": row["codigo_femaco"].upper()}).fetchone():
+                        continue
                     conn.execute(text("""
                         INSERT INTO dim_productos
                             (sku, codigo_femaco, nombre_producto, categoria,

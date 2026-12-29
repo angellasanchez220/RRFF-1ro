@@ -450,6 +450,17 @@ def _extraer_datos(engine) -> pd.DataFrame:
             WHERE estado IN ('EN_TRANSITO', 'EN_AFORO', 'RETRASADO')
             GROUP BY sku
         ) t ON d.sku = t.sku
+        WHERE NOT (
+            UPPER(TRIM(d.sku)) = UPPER(TRIM(COALESCE(d.codigo_femaco, '')))
+            AND UPPER(TRIM(COALESCE(d.nombre_producto, ''))) = 'PRODUCTO NUEVO'
+            AND COALESCE(d.stock_act, 0) = 0
+            AND COALESCE(f.total_unidades_semanas_cerradas, 0) = 0
+            AND EXISTS (
+                SELECT 1 FROM dim_productos real
+                WHERE UPPER(TRIM(real.codigo_femaco)) = UPPER(TRIM(d.codigo_femaco))
+                  AND UPPER(TRIM(real.sku)) <> UPPER(TRIM(d.sku))
+            )
+        )
         ORDER BY d.sku
     """
 

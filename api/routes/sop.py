@@ -63,6 +63,21 @@ def _normalize_internal_code(value) -> str:
     return str(value).strip().upper()
 
 
+def _remove_shadow_product_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Oculta el SKU provisional sólo si ya existe su SKU real sin perder stock."""
+    required = {"sku", "codigo_femaco", "nombre_producto", "stock_act"}
+    if df.empty or not required.issubset(df.columns):
+        return df
+    sku = df["sku"].fillna("").astype(str).str.strip().str.upper()
+    code = df["codigo_femaco"].fillna("").astype(str).str.strip().str.upper()
+    real_codes = set(code[(code != "") & (sku != code)])
+    placeholder = df["nombre_producto"].fillna("").astype(str).str.strip().str.upper().eq("PRODUCTO NUEVO")
+    empty_stock = pd.to_numeric(df["stock_act"], errors="coerce").fillna(0).eq(0)
+    sales = pd.to_numeric(df["total_4_sem_uds"], errors="coerce").fillna(0) if "total_4_sem_uds" in df else 0
+    shadow = placeholder & empty_stock & (sales == 0) & sku.eq(code) & code.isin(real_codes)
+    return df.loc[~shadow].copy()
+
+
 @lru_cache(maxsize=1)
 def _load_english_descriptions() -> dict:
     """Carga el catálogo inglés entregado por FEMACO, indexado por código interno."""
@@ -414,6 +429,8 @@ def get_sop(include_discontinued: bool = False):
                 df_sop = pd.read_sql(text("SELECT * FROM planificacion_sop ORDER BY sku"), conn)
             except Exception:
                 return {"data": [], "total": 0}  # Base de datos vacia
+
+        df_sop = _remove_shadow_product_rows(df_sop)
 
         # Semanas correctas desde fact_ventas
         try:
