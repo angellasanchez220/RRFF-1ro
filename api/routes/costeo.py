@@ -243,13 +243,24 @@ async def preview_documents(
     inv = inspect_workbook(invoice_content, invoice.filename or "invoice.xlsx", "INVOICE")
     pl_profile = inspect_costing_profile(pl_content, packing_list.filename or "packing-list.xlsx", "PL")
     inv_profile = inspect_costing_profile(invoice_content, invoice.filename or "invoice.xlsx", "INVOICE")
+    profile_expenses = pl_profile["expenses"] + inv_profile["expenses"]
+    invoice_freight = next((item for item in inv_profile["expenses"]
+                            if item["catalogo_id"] == "catalog_flete_internacional" and not item.get("standard")), None)
+    if invoice_freight:
+        # CIF incluye el flete declarado: reemplaza el estándar del PL, y si
+        # también figura en el PL no se carga dos veces.
+        profile_expenses = [item for item in profile_expenses
+                            if item["catalogo_id"] != "catalog_flete_internacional"]
+        pl_freight = next((item for item in pl_profile["expenses"]
+                           if item["catalogo_id"] == "catalog_flete_internacional" and not item.get("standard")), None)
+        profile_expenses.append(pl_freight or invoice_freight)
     pl_block, invoice_block = select_block(pl), select_block(inv)
     return {"packing_list": pl, "invoice": inv,
             "suggested": {"pl_block_id": pl_block["id"], "invoice_block_id": invoice_block["id"]},
             "validation_issues": pl_block.get("validation_issues", []) + invoice_block.get("validation_issues", []),
             "discrepancies": reconcile_documents(pl_block["lines"], invoice_block["lines"]),
             "femaco_real": {"exchange_hint": pl_profile["exchange_hint"] or inv_profile["exchange_hint"],
-                            "expenses": pl_profile["expenses"] + inv_profile["expenses"],
+                            "expenses": profile_expenses,
                             "purchase_basis": "FOB: líneas del Invoice; el total CIF no se suma de nuevo"}}
 
 

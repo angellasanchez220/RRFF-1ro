@@ -110,7 +110,7 @@ def test_manual_costeo_still_uses_volume_by_default():
     assert rows["B"]["expense_allocations"]["common"] == Decimal("100.00")
 
 
-def test_femaco_real_pl_standards_fill_only_missing_document_amounts():
+def test_femaco_real_pl_document_amounts_take_priority_over_base_values():
     wb = Workbook()
     ws = wb.active
     ws["M3"], ws["N3"], ws["O3"] = 950, 1.05, 997.5
@@ -131,12 +131,16 @@ def test_femaco_real_pl_standards_fill_only_missing_document_amounts():
     assert by_id["catalog_flete_nacional"]["standard"] is True
 
 
-def test_femaco_real_does_not_invent_missing_invoice_expenses():
+def test_femaco_real_marks_missing_invoice_amounts_as_base_values():
     wb = Workbook()
     stream = io.BytesIO()
     wb.save(stream)
     result = inspect_costing_profile(stream.getvalue(), "invoice.xlsx", "INVOICE")
-    assert result["expenses"] == []
+    assert len(result["expenses"]) == 5
+    assert all(item["standard"] and item["needs_review"] for item in result["expenses"])
+    agency = next(item for item in result["expenses"] if item["catalogo_id"] == "catalog_agencia_aduanas")
+    assert agency["monto"] == Decimal("235980")
+    assert agency["allocation_basis"] == "PURCHASE_VALUE"
 
 
 def test_container_scope_only_allocates_to_eligible_lines():
