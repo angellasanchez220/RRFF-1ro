@@ -24,6 +24,62 @@ from api.services.costing_engine import (
 )
 
 
+def test_combined_invoice_and_container_workbook_uses_only_correct_sheets():
+    workbook = Workbook()
+    invoice = workbook.active
+    invoice.title = "Invoice"
+    invoice.append(["Item No.", "Description", "Quantity", "Unit", "Unit Price (USD)", "Amount (USD)"])
+    invoice.append(["A1", "Product A", 10, "SETS", 2, 20])
+    invoice.append(["TOTAL FOB", None, 10, None, None, 20])
+    packing = workbook.create_sheet("Container Details")
+    packing.append(["CONTAINER ABCD1234567"])
+    packing.append(["Item No.", "Description", "Quantity", "Cartons", "CBM"])
+    packing.append(["A1", "Product A", 6, 1, 0.6])
+    packing.append(["SUBTOTAL", None, 6, 1, 0.6])
+    packing.append(["CONTAINER EFGH1234567"])
+    packing.append(["Item No.", "Description", "Quantity", "Cartons", "CBM"])
+    packing.append(["A1", "Product A", 4, 1, 0.4])
+    stream = io.BytesIO(); workbook.save(stream)
+    pl = select_block(inspect_workbook(stream.getvalue(), "combined.xlsx", "PL"))
+    inv = select_block(inspect_workbook(stream.getvalue(), "combined.xlsx", "INVOICE"))
+    assert pl["id"] == "Container Details:all-containers"
+    assert [(row["container"], row["quantity"]) for row in pl["lines"]] == [
+        ("ABCD1234567", 6), ("EFGH1234567", 4)]
+    assert pl["volume_total"] == Decimal("1.0")
+    assert len(inv["lines"]) == 1
+    assert inv["lines"][0]["unit_price"] == Decimal("2")
+    assert inv["lines"][0]["total_value"] == Decimal("20")
+    assert reconcile_documents(pl["lines"], inv["lines"]) == []
+
+
+def test_user_supplied_ch261128_workbooks_are_reconciled_without_double_counting():
+    folder = Path(os.environ.get("COSTEO_SAMPLE_CH261128_DIR", ""))
+    pl_path = folder / "CH261128__Packing_List_EN_ES.xlsx"
+    inv_path = folder / "CH261128_Invoice_Packing_List_EN_ES.xlsx"
+    if not pl_path.is_file() or not inv_path.is_file():
+        pytest.skip("Archivos reales CH261128 no disponibles en este entorno")
+    pl = inspect_workbook(pl_path.read_bytes(), pl_path.name, "PL")
+    inv = inspect_workbook(inv_path.read_bytes(), inv_path.name, "INVOICE")
+    pl_block, inv_block = select_block(pl), select_block(inv)
+    assert pl["metadata"]["invoice"] == "CH261128"
+    assert pl_block["id"] == "Container Details:all-containers"
+    assert pl_block["line_count"] == 36
+    assert pl_block["container_count"] == 5
+    assert pl_block["quantity_total"] == inv_block["quantity_total"] == Decimal("111624")
+    assert pl_block["volume_total"] == Decimal("319.157056")
+    assert inv_block["line_count"] == 18
+    assert not pl_block["validation_issues"] and not inv_block["validation_issues"]
+    assert sum((line["total_value"] for line in inv_block["lines"]), Decimal(0)) == Decimal("134768.64")
+    assert reconcile_documents(pl_block["lines"], inv_block["lines"]) == []
+    mixed = [line for line in pl_block["lines"] if line.get("mix_group") == "MIX-01"]
+    assert {line["sku"] for line in mixed} == {"C9404", "C9434", "C9433"}
+    assert sum((line["volume_total"] for line in mixed), Decimal(0)) == Decimal("1.344")
+    freight = next(item for item in inspect_costing_profile(inv_path.read_bytes(), inv_path.name, "INVOICE")["expenses"]
+                   if item["catalogo_id"] == "catalog_flete_internacional")
+    assert freight["monto"] == Decimal("26000")
+    assert freight["source_cell"] == "G29"
+
+
 def test_weighted_exchange_rate_uses_effective_clp_paid():
     payments = [
         {"amount_usd": 500, "exchange_rate": 920},

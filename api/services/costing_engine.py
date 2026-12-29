@@ -190,8 +190,11 @@ def _match_field(header: Any) -> str | None:
     normalized = normalize_header(header)
     if not normalized:
         return None
-    for field, aliases in ALIASES.items():
-        if any(normalized == alias or normalized.startswith(alias + " ") for alias in aliases):
+    # "Unit Price (USD)" no debe caer en el alias más corto "Unit".
+    candidates = sorted(((alias, field) for field, aliases in ALIASES.items() for alias in aliases),
+                        key=lambda pair: len(pair[0]), reverse=True)
+    for alias, field in candidates:
+        if normalized == alias or normalized.startswith(alias + " "):
             return field
     return None
 
@@ -331,6 +334,10 @@ def _extract_document_metadata(workbook) -> dict:
     }
     metadata = {}
     for sheet in workbook.worksheets:
+        if not metadata.get("supplier") and sheet.cell(1, 1).value:
+            first = str(sheet.cell(1, 1).value).strip()
+            if re.search(r"\b(?:LTD|LIMITED|CO\.|COMPANY|S\.A\.)\b", first, re.I):
+                metadata["supplier"] = first
         for row in range(1, min(sheet.max_row, 35) + 1):
             for col in range(1, min(sheet.max_column, 20) + 1):
                 raw = sheet.cell(row, col).value
@@ -348,6 +355,14 @@ def _extract_document_metadata(workbook) -> dict:
                             break
                     if candidate not in (None, ""):
                         metadata[field] = str(candidate).strip()
+                if "invoice" not in metadata:
+                    match = re.search(r"\bINVOICE\s*:\s*([A-Z0-9-]+)", str(raw), re.I)
+                    if match:
+                        metadata["invoice"] = match.group(1)
+                if "document_date" not in metadata:
+                    match = re.search(r"\b(\d{1,2}\s+[A-Z]{3}\s+20\d{2})\b", str(raw), re.I)
+                    if match:
+                        metadata["document_date"] = match.group(1)
     return metadata
 
 
@@ -452,21 +467,26 @@ def inspect_costing_profile(content: bytes, filename: str, document_type: str) -
         value_sheet = values[sheet.title]
         exchange = exchange or _profile_exchange_hint(sheet, value_sheet)
         expenses.extend({**hint, "filename": filename} for hint in _profile_expense_hints(sheet, value_sheet, document_type))
-        if document_type.upper() == "INVOICE":
+        if document_type.upper() == "INVOICE" and _sheet_role(sheet.title) in (None, "INVOICE"):
             for row in range(1, sheet.max_row + 1):
                 for col in range(1, sheet.max_column):
                     label = normalize_header(_merged_value(sheet, row, col))
-                    if label not in {"freight fee", "freight charge"}:
+                    if label not in {"freight fee", "freight charge", "ocean freight"}:
                         continue
-                    amount, source = _safe_formula_value(sheet, value_sheet, row, col + 1)
-                    amount = optional_decimal(amount)
-                    if amount is not None and amount > 0:
+                    candidates = []
+                    for amount_col in range(col + 1, sheet.max_column + 1):
+                        amount, source = _safe_formula_value(sheet, value_sheet, row, amount_col)
+                        amount = optional_decimal(amount)
+                        if amount is not None and amount > 0:
+                            candidates.append((amount_col, amount, source))
+                    if candidates:
+                        amount_col, amount, source = candidates[-1]
                         expenses.append({"catalogo_id": "catalog_flete_internacional",
                                          "nombre": "Flete internacional", "monto": amount,
                                          "moneda": "USD", "document_type": "INVOICE",
                                          "allocation_basis": "VOLUME", "filename": filename,
                                          "source_sheet": sheet.title,
-                                         "source_cell": sheet.cell(row, col + 1).coordinate,
+                                         "source_cell": sheet.cell(row, amount_col).coordinate,
                                          "value_source": source, "needs_review": False})
     if document_type.upper() == "PL":
         detected = {item["catalogo_id"] for item in expenses}
@@ -491,6 +511,67 @@ def inspect_costing_profile(content: bytes, filename: str, document_type: str) -
     return {"filename": filename, "exchange_hint": exchange, "expenses": expenses}
 
 
+def _sheet_role(title: str) -> str | None:
+    name = normalize_header(title)
+    if ("invoice" in name or "factura" in name) and ("packing" in name or "container" in name):
+        return None
+    if "invoice" in name or "factura" in name:
+        return "INVOICE"
+    if "packing" in name or "container" in name or "contenedor" in name:
+        return "PL"
+    return None
+
+
+def _section_container(sheet, header_row: int) -> str | None:
+    for row in range(header_row - 1, max(0, header_row - 4), -1):
+        heading = str(sheet.cell(row, 1).value or "")
+        match = re.search(r"\bCONTAINER\s+([A-Z]{4}\d{7})\b", heading, re.I)
+        if match:
+            return match.group(1).upper()
+    return None
+
+
+def _resolve_shared_mix_volume(lines: list[dict]) -> None:
+    """Reparte un volumen compartido sólo si las otras líneas del mismo SKU
+    demuestran el volumen unitario y su suma coincide con el total del pallet.
+    """
+    reference = defaultdict(list)
+    groups = defaultdict(list)
+    for line in lines:
+        if line.get("mix_group"):
+            groups[(line.get("container"), line["mix_group"])].append(line)
+        elif line.get("sku") and line.get("quantity") and line.get("volume_total"):
+            reference[line["sku"]].append(line["volume_total"] / line["quantity"])
+    for members in groups.values():
+        anchors = [line for line in members if line.get("volume_total") is not None and line["volume_total"] > 0]
+        if len(anchors) != 1 or len(members) < 2:
+            continue
+        derived = []
+        for line in members:
+            rates = reference.get(line.get("sku"), [])
+            if not rates or line.get("quantity") is None or any(abs(rate - rates[0]) > Decimal("0.00000001") for rate in rates):
+                break
+            derived.append(line["quantity"] * rates[0])
+        if len(derived) != len(members) or abs(sum(derived, ZERO) - anchors[0]["volume_total"]) > Decimal("0.000001"):
+            continue
+        shared_total = anchors[0]["volume_total"]
+        for line, volume in zip(members, derived):
+            line["shared_volume_total"] = shared_total
+            line["volume_total"] = volume
+            line["volume_source"] = "derived_shared_package_volume"
+
+
+def _summarize_block(block_id: str, sheet: str, header_row: int, kind: str,
+                     mapping: dict, lines: list[dict], document_type: str,
+                     filename: str) -> dict:
+    return {"id": block_id, "sheet": sheet, "header_row": header_row,
+            "kind": kind, "mapping": mapping, "line_count": len(lines),
+            "container_count": len({line.get("container") for line in lines if line.get("container")}),
+            "quantity_total": sum((line["quantity"] for line in lines if line.get("quantity") is not None), ZERO),
+            "volume_total": sum((line["volume_total"] for line in lines if line.get("volume_total") is not None), ZERO),
+            "validation_issues": line_validation_issues(lines, document_type, filename), "lines": lines}
+
+
 def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
     """Detecta bloques comerciales sin sumar bloques detalle y consolidado."""
     formula_wb = load_workbook(io.BytesIO(content), data_only=False, read_only=False)
@@ -498,15 +579,28 @@ def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
     sheets = []
     for formula_sheet in formula_wb.worksheets:
         value_sheet = value_wb[formula_sheet.title]
+        role = _sheet_role(formula_sheet.title)
+        if role and role != document_type.upper():
+            sheets.append({"name": formula_sheet.title, "blocks": []})
+            continue
         header_rows = _find_header_rows(formula_sheet)
         blocks = []
         for block_index, (header_row, mapping) in enumerate(header_rows):
             next_header = header_rows[block_index + 1][0] if block_index + 1 < len(header_rows) else formula_sheet.max_row + 1
+            section_container = _section_container(formula_sheet, header_row)
             segments: list[list[dict]] = []
             lines: list[dict] = []
             empty_run = 0
             for row in range(header_row + 1, next_header):
                 sku, _ = _safe_formula_value(formula_sheet, value_sheet, row, mapping["sku"])
+                sku_text = str(sku or "").strip()
+                sku_label = normalize_header(sku_text)
+                if sku_label.startswith("container summary"):
+                    break
+                if sku_label.startswith(("total", "subtotal", "ocean freight", "currency", "packages", "measurement shown", "container ", "40hq ", "40gp ")):
+                    continue
+                if _merged_anchor(formula_sheet, row, mapping["sku"]) == _merged_anchor(formula_sheet, row, mapping["quantity"]):
+                    continue
                 probes = []
                 for probe_field in ("quantity", "description_en", "description_es"):
                     if mapping.get(probe_field):
@@ -523,6 +617,11 @@ def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
                 empty_run = 0
                 line = {"source_row": row, "sheet": formula_sheet.title, "document": filename,
                         "sku": str(sku).strip() if sku is not None else None, "source_cells": {}}
+                mix = re.fullmatch(r"(.+?)\s*/\s*(MIX[- ]?\d+)\s*", sku_text, re.I)
+                if mix:
+                    line["sku_original"] = sku_text
+                    line["sku"] = mix.group(1).strip()
+                    line["mix_group"] = mix.group(2).upper().replace(" ", "-")
                 for field, col in mapping.items():
                     if field == "sku":
                         continue
@@ -540,6 +639,8 @@ def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
                         line[field] = optional_decimal(raw, field)
                     else:
                         line[field] = str(raw).strip() if raw is not None else None
+                if section_container and not line.get("container"):
+                    line["container"] = section_container
                 qty = line.get("quantity")
                 volume = line.get("volume_total")
                 per_box = line.get("volume_per_box")
@@ -561,19 +662,22 @@ def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
                 lines = segment
                 container_count = len({x.get("container") for x in lines if x.get("container")})
                 block_kind = "detail" if container_count else ("consolidated" if segment_index else "detail")
-                blocks.append({
-                    "id": f"{formula_sheet.title}:{header_row}:{segment_index + 1}",
-                    "sheet": formula_sheet.title,
-                    "header_row": header_row,
-                    "kind": block_kind,
-                    "mapping": mapping,
-                    "line_count": len(lines),
-                    "container_count": container_count,
-                    "quantity_total": sum((x["quantity"] for x in lines if x.get("quantity") is not None), ZERO),
-                    "volume_total": sum((x["volume_total"] for x in lines if x.get("volume_total") is not None), ZERO),
-                    "validation_issues": line_validation_issues(lines, document_type, filename),
-                    "lines": lines,
-                })
+                _resolve_shared_mix_volume(lines)
+                blocks.append(_summarize_block(f"{formula_sheet.title}:{header_row}:{segment_index + 1}",
+                                               formula_sheet.title, header_row, block_kind, mapping,
+                                               lines, document_type, filename))
+        container_blocks = [block for block in blocks if block["container_count"] == 1]
+        if len(container_blocks) > 1 and len({block["lines"][0]["container"] for block in container_blocks}) == len(container_blocks):
+            combined_lines = [line for block in container_blocks for line in block["lines"]]
+            _resolve_shared_mix_volume(combined_lines)
+            for index, block in enumerate(blocks):
+                if block in container_blocks:
+                    blocks[index] = _summarize_block(block["id"], block["sheet"], block["header_row"],
+                                                     block["kind"], block["mapping"], block["lines"],
+                                                     document_type, filename)
+            blocks.append(_summarize_block(f"{formula_sheet.title}:all-containers", formula_sheet.title,
+                                           container_blocks[0]["header_row"], "detail", container_blocks[0]["mapping"],
+                                           combined_lines, document_type, filename))
         sheets.append({"name": formula_sheet.title, "blocks": blocks})
     return {"filename": filename, "document_type": document_type.upper(),
             "metadata": _extract_document_metadata(value_wb), "sheets": sheets}
