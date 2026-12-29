@@ -213,13 +213,14 @@ def test_batch_import_uses_per_shipment_rate_and_leaves_estimated_version(monkey
     monkeypatch.setattr(costeo, "calculate_operation", lambda op, body, user: {"total_cost_clp": Decimal("25000")})
     monkeypatch.setattr(costeo, "close_operation", lambda op, body, user: calls.setdefault("close", body))
     result = asyncio.run(costeo.import_costing_batch_shipment(token,
-        costeo.BatchImportInput(reference="19CL09066", base_rate=Decimal("950")), {"sub": "controller"}))
+        costeo.BatchImportInput(reference="19CL09066", base_rate=Decimal("950"), fecha_recepcion="2026-12-03"), {"sub": "controller"}))
     assert result["status"] == "ESTIMADO"
     assert calls["payments"][0].tipo_cambio_base == Decimal("950")
     assert calls["payments"][0].factor_margen == Decimal("1.05")
     assert calls["payments"][0].porcentaje == Decimal("100")
     assert calls["close"].estado == "ESTIMADO"
     assert calls["operation"].metadata["costing_profile"] == "FEMACO_REAL"
+    assert calls["operation"].metadata["fecha_recepcion_sugerida"] == "2026-12-03"
     assert calls["expenses"]
 
 
@@ -243,6 +244,27 @@ def test_batch_import_does_not_duplicate_existing_documents(monkeypatch, tmp_pat
     monkeypatch.setattr(costeo, "engine", SimpleNamespace(connect=connect))
     monkeypatch.setattr(costeo, "create_operation", Mock(side_effect=AssertionError("No debe duplicar")))
     response = asyncio.run(costeo.import_costing_batch_shipment(token,
-        costeo.BatchImportInput(reference="19CL09066", base_rate=Decimal("950")), {"sub": "controller"}))
+        costeo.BatchImportInput(reference="19CL09066", base_rate=Decimal("950"), fecha_recepcion="2026-12-03"), {"sub": "controller"}))
     assert response["status"] == "EXISTENTE"
     assert response["operation_id"] == "existing"
+
+
+def test_receivable_prefills_batch_receipt_date_without_creating_lots(monkeypatch):
+    connection = Mock()
+    def query(statement, params=None):
+        sql = str(statement)
+        if "fecha_recepcion_sugerida" in sql:
+            return Mock(fetchone=Mock(return_value=SimpleNamespace(fecha_recepcion_sugerida="2026-12-03")))
+        if "FROM costeo_versiones" in sql:
+            return Mock(fetchone=Mock(return_value=SimpleNamespace(id="version_1", numero=1)))
+        return Mock(fetchall=Mock(return_value=[]))
+    connection.execute.side_effect = query
+
+    @contextmanager
+    def connect():
+        yield connection
+
+    monkeypatch.setattr(costeo, "engine", SimpleNamespace(connect=connect))
+    response = costeo.get_receivable("cost_batch", {"sub": "controller"})
+    assert response["fecha_recepcion_sugerida"] == "2026-12-03"
+    assert response["lines"] == []

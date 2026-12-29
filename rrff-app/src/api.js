@@ -172,9 +172,9 @@ export async function inspectCosteoBatchShipment(token, reference) {
   }), `No fue posible revisar el envío ${reference}`);
 }
 
-export async function importCosteoBatchShipment(token, reference, baseRate) {
+export async function importCosteoBatchShipment(token, reference, baseRate, receiptDate) {
   return handleResponseJson(await apiFetch(`${BASE}/costeo/batch/${token}/import`, {
-    method: 'POST', headers: authHeaders(), body: JSON.stringify({ reference, base_rate: baseRate }),
+    method: 'POST', headers: authHeaders(), body: JSON.stringify({ reference, base_rate: baseRate, fecha_recepcion: receiptDate }),
   }), `No fue posible importar el envío ${reference}`);
 }
 

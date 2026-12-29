@@ -241,6 +241,7 @@ class CalculateInput(BaseModel):
 class BatchImportInput(BaseModel):
     reference: str
     base_rate: Decimal
+    fecha_recepcion: date
 
 
 class CloseInput(BaseModel):
@@ -516,6 +517,7 @@ async def import_costing_batch_shipment(token: str, body: BatchImportInput,
             pi_referencias=[metadata["pi"]] if metadata.get("pi") else [],
             metadata={"costing_profile": "FEMACO_REAL", "batch_key": data["batch_key"],
                       "batch_folder": shipment["reference"], "exchange_hint": {"base_rate": str(body.base_rate)},
+                      "fecha_recepcion_sugerida": body.fecha_recepcion.isoformat(),
                       "invoice_reference": metadata.get("invoice")}), payload)
     except IntegrityError:
         with engine.connect() as conn:
@@ -1155,6 +1157,7 @@ def create_receipt(operation_id: str, body: ReceiptInput, payload: dict = Depend
 @router.get("/operations/{operation_id}/receivable")
 def get_receivable(operation_id: str, _: dict = Depends(require_authenticated)):
     with engine.connect() as conn:
+        operation = conn.execute(text("SELECT metadata->>'fecha_recepcion_sugerida' AS fecha_recepcion_sugerida FROM costeo_operaciones WHERE id=:op"), {"op": operation_id}).fetchone()
         version = conn.execute(text("SELECT id,numero FROM costeo_versiones WHERE operacion_id=:op AND estado='DEFINITIVO' ORDER BY numero DESC LIMIT 1"), {"op": operation_id}).fetchone()
         if not version:
             raise HTTPException(409, "La operación todavía no tiene un costeo definitivo")
@@ -1167,7 +1170,9 @@ def get_receivable(operation_id: str, _: dict = Depends(require_authenticated)):
             LEFT JOIN costeo_recepciones h ON h.id=d.recepcion_id AND h.version_id=r.version_id
             WHERE r.version_id=:version GROUP BY r.sku,r.codigo_femaco,r.cantidad,r.costo_unitario_clp ORDER BY r.sku
         """), {"version": version.id}).fetchall()
-    return {"version_id": version.id, "version": version.numero, "lines": [_rowdict(row) for row in rows]}
+    return {"version_id": version.id, "version": version.numero,
+            "fecha_recepcion_sugerida": operation.fecha_recepcion_sugerida if operation else None,
+            "lines": [_rowdict(row) for row in rows]}
 
 
 @router.post("/operations/{operation_id}/rectify")
