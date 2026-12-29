@@ -6,9 +6,7 @@ import re
 import zipfile
 from pathlib import PurePosixPath
 
-from openpyxl import load_workbook
-
-from api.services.costing_engine import normalize_header
+from api.services.costing_engine import _load_costing_workbooks, normalize_header
 
 
 MAX_BATCH_BYTES = 100 * 1024 * 1024
@@ -18,9 +16,9 @@ MAX_BATCH_SHIPMENTS = 40
 SHIPMENT_FOLDER = re.compile(r"^(?:\d{2})?CL[A-Z0-9-]{4,}$", re.I)
 
 
-def _infer_excel_role(content: bytes) -> str | None:
+def _infer_excel_role(content: bytes, filename: str) -> str | None:
     try:
-        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=False)
+        workbook, _ = _load_costing_workbooks(content, filename)
         markers = set()
         for sheet in workbook.worksheets:
             title = normalize_header(sheet.title)
@@ -73,13 +71,13 @@ def scan_costing_archive(content: bytes) -> list[dict]:
                     continue
                 reference = path.parts[folder_index].upper()
                 shipment = shipments.setdefault(reference, {"reference": reference, "files": [], "errors": []})
-                if path.suffix.lower() != ".xlsx":
+                if path.suffix.lower() not in {".xlsx", ".xls"}:
                     continue
                 name = path.stem.lower()
                 role = "INVOICE" if re.search(r"invoice|factura|(^|[_\W])inv([_\W]|$)", name) else (
                     "PL" if re.search(r"packing|(^|[_\W])pl([_\W]|$)", name) else None)
                 if role is None:
-                    role = _infer_excel_role(archive.read(item))
+                    role = _infer_excel_role(archive.read(item), path.name)
                 shipment["files"].append({"path": item.filename, "name": path.name,
                                           "role": role, "size": item.file_size})
             if not shipments:

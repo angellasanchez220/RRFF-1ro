@@ -17,9 +17,9 @@ from starlette.requests import Request
 os.environ.setdefault("DB_PASS", "test-only")
 
 from api.routes import costeo
-from api.services.costing_batch import scan_costing_archive
+from api.services.costing_batch import read_archive_member, scan_costing_archive
 from api.services.costing_schema import costing_schema_migrations
-from api.services.costing_engine import calculate_costs, prepare_calculation_lines
+from api.services.costing_engine import calculate_costs, inspect_workbook, prepare_calculation_lines, select_block
 
 
 def make_workbook(kind: str) -> bytes:
@@ -66,6 +66,52 @@ def test_zip_scan_infers_role_from_excel_headers_when_names_are_generic():
     shipment = scan_costing_archive(output.getvalue())[0]
     assert [item["role"] for item in shipment["files"]] == ["PL", "INVOICE"]
     assert shipment["errors"] == []
+
+
+def test_pl_pkg_and_total_cbm_headers_keep_product_volume_and_skip_fob_footer():
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Item no.", "Description", "Qty", "PKG.", "CBM/CTN", "Ttl CBM"])
+    sheet.append(["F7484", "Producto", 1200, 150, 0.008, "=D2*E2"])
+    sheet.append([None, "FOB SHANGHAI", None, None, None, 1.2])
+    output = io.BytesIO(); book.save(output)
+    block = select_block(inspect_workbook(output.getvalue(), "pl.xlsx", "PL"))
+    assert len(block["lines"]) == 1
+    assert block["lines"][0]["boxes"] == Decimal("150")
+    assert block["lines"][0]["volume_total"] == Decimal("1.2")
+
+
+def test_pl_cbm_followed_by_total_cbm_uses_second_column_as_total():
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Item no.", "Description", "Qty", "CTN", "cbm", "Total cbm"])
+    sheet.append(["F7501", "Producto", 4160, 260, 0.0075, "=D2*E2"])
+    output = io.BytesIO(); book.save(output)
+    block = select_block(inspect_workbook(output.getvalue(), "pl.xlsx", "PL"))
+    assert block["lines"][0]["volume_per_box"] == Decimal("0.0075")
+    assert block["lines"][0]["volume_total"] == Decimal("1.95")
+
+
+def test_real_costing_zip_recognizes_legacy_xls_and_shipment_headers():
+    path = os.environ.get("COSTEO_SAMPLE_INVOICES_ZIP")
+    if not path:
+        pytest.skip("ZIP comercial disponible solo en el entorno de prueba local")
+    pytest.importorskip("xlrd")
+    content = Path(path).read_bytes()
+    shipments = {row["reference"]: row for row in scan_costing_archive(content)}
+    for reference, expected in (("19CL09057B", 20), ("19CL09058B", 24), ("19CL09060A", 16)):
+        shipment = shipments[reference]
+        assert shipment["errors"] == []
+        file = next(row for row in shipment["files"] if row["role"] == "PL")
+        block = select_block(inspect_workbook(read_archive_member(content, file["path"]), file["name"], "PL"))
+        assert len(block["lines"]) == expected
+        assert all(line["quantity"] > 0 and line["volume_total"] > 0 for line in block["lines"])
+    from api.services.costing_engine import inspect_costing_profile
+    invoice = next(row for row in shipments["19CL09060A"]["files"] if row["role"] == "INVOICE")
+    hints = inspect_costing_profile(read_archive_member(content, invoice["path"]), invoice["name"], "INVOICE")
+    freight = next(row for row in hints["expenses"] if row["catalogo_id"] == "catalog_flete_internacional")
+    assert freight["monto"] == Decimal("4800")
+    assert freight["includes_insurance"] is True
 
 
 def test_batch_preflight_uses_pl_and_invoice_without_duplicate_lines():

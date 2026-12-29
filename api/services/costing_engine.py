@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Iterable
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
 
 
@@ -174,16 +174,50 @@ ALIASES = {
     "description_es": ("description es", "spanish description", "descripcion"),
     "quantity": ("qty", "quantity", "cantidad", "unidades", "units"),
     "unit": ("unit", "unidad", "uom"),
-    "boxes": ("ctn", "cartons", "cajas", "box qty"),
+    "boxes": ("ctn", "cartons", "cajas", "box qty", "pkg", "pkgs"),
     "gross_weight": ("gross weight", "g w", "peso bruto"),
     "net_weight": ("net weight", "n w", "peso neto"),
     "volume_per_box": ("volume ctn", "cbm ctn", "m3 ctn", "volumen caja"),
-    "volume_total": ("total volume", "volume total", "volume", "cbm", "m3", "volumen total"),
+    "volume_total": ("total volume", "volume total", "volume", "cbm", "m3", "volumen total", "ttl cbm", "total cbm"),
     "container": ("container no", "container", "contenedor"),
     "seal": ("seal no", "seal", "sello"),
     "unit_price": ("unit price", "price", "precio unitario", "usd unit"),
-    "total_value": ("amount", "total value", "total price", "valor total", "importe"),
+    "total_value": ("amount", "total value", "total price", "valor total", "importe", "total"),
 }
+
+
+def _load_costing_workbooks(content: bytes, filename: str):
+    """Lee XLSX o XLS antiguo sin modificar el documento comercial original."""
+    if content.startswith(b"\xd0\xcf\x11\xe0") or filename.lower().endswith(".xls"):
+        import xlrd
+
+        source = xlrd.open_workbook(file_contents=content, formatting_info=True)
+        workbook = Workbook()
+        workbook.remove(workbook.active)
+        for original in source.sheets():
+            sheet = workbook.create_sheet(original.name)
+            for row in range(original.nrows):
+                for col in range(original.ncols):
+                    cell = original.cell(row, col)
+                    if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK, xlrd.XL_CELL_ERROR):
+                        continue
+                    value = cell.value
+                    if cell.ctype == xlrd.XL_CELL_DATE:
+                        value = xlrd.xldate_as_datetime(value, source.datemode)
+                    elif cell.ctype == xlrd.XL_CELL_NUMBER and value.is_integer():
+                        value = int(value)
+                    elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
+                        value = bool(value)
+                    sheet.cell(row + 1, col + 1, value)
+            for row_start, row_end, col_start, col_end in original.merged_cells:
+                sheet.merge_cells(start_row=row_start + 1, end_row=row_end,
+                                  start_column=col_start + 1, end_column=col_end)
+        source.release_resources()
+        # XLS guarda los resultados de las fórmulas. xlrd entrega esos valores
+        # calculados; no inventamos ni intentamos reescribir fórmulas antiguas.
+        return workbook, workbook
+    return (load_workbook(io.BytesIO(content), data_only=False, read_only=False),
+            load_workbook(io.BytesIO(content), data_only=True, read_only=False))
 
 
 def _match_field(header: Any) -> str | None:
@@ -309,6 +343,12 @@ def _find_header_rows(sheet) -> list[tuple[int, dict[str, int]]]:
         mapping: dict[str, int] = {}
         for col in range(1, min(sheet.max_column, 40) + 1):
             field = _match_field(sheet.cell(row, col).value)
+            if field == "volume_total" and "volume_total" in mapping:
+                # "cbm" seguido de "Total cbm": el primero es por caja.
+                if normalize_header(sheet.cell(row, col).value).startswith(("total ", "ttl ")):
+                    mapping["volume_per_box"] = mapping["volume_total"]
+                    mapping["volume_total"] = col
+                continue
             # Los documentos del proveedor usan dos columnas llamadas
             # "Description": inglés primero y español después.
             if field == "description_en" and field in mapping:
@@ -459,8 +499,7 @@ def _profile_expense_hints(formula_sheet, value_sheet, document_type: str) -> li
 
 def inspect_costing_profile(content: bytes, filename: str, document_type: str) -> dict:
     """Propone gastos y dólar de referencia sin modificar los Excel originales."""
-    formulas = load_workbook(io.BytesIO(content), data_only=False, read_only=False)
-    values = load_workbook(io.BytesIO(content), data_only=True, read_only=False)
+    formulas, values = _load_costing_workbooks(content, filename)
     expenses = []
     exchange = None
     for sheet in formulas.worksheets:
@@ -471,7 +510,7 @@ def inspect_costing_profile(content: bytes, filename: str, document_type: str) -
             for row in range(1, sheet.max_row + 1):
                 for col in range(1, sheet.max_column):
                     label = normalize_header(_merged_value(sheet, row, col))
-                    if label not in {"freight fee", "freight charge", "ocean freight"}:
+                    if label not in {"freight fee", "freight charge", "ocean freight", "freight insurance", "freight and insurance"}:
                         continue
                     candidates = []
                     for amount_col in range(col + 1, sheet.max_column + 1):
@@ -481,8 +520,10 @@ def inspect_costing_profile(content: bytes, filename: str, document_type: str) -
                             candidates.append((amount_col, amount, source))
                     if candidates:
                         amount_col, amount, source = candidates[-1]
+                        includes_insurance = label in {"freight insurance", "freight and insurance"}
                         expenses.append({"catalogo_id": "catalog_flete_internacional",
-                                         "nombre": "Flete internacional", "monto": amount,
+                                         "nombre": "Flete y seguro internacional" if includes_insurance else "Flete internacional",
+                                         "includes_insurance": includes_insurance, "monto": amount,
                                          "moneda": "USD", "document_type": "INVOICE",
                                          "allocation_basis": "VOLUME", "filename": filename,
                                          "source_sheet": sheet.title,
@@ -574,8 +615,7 @@ def _summarize_block(block_id: str, sheet: str, header_row: int, kind: str,
 
 def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
     """Detecta bloques comerciales sin sumar bloques detalle y consolidado."""
-    formula_wb = load_workbook(io.BytesIO(content), data_only=False, read_only=False)
-    value_wb = load_workbook(io.BytesIO(content), data_only=True, read_only=False)
+    formula_wb, value_wb = _load_costing_workbooks(content, filename)
     sheets = []
     for formula_sheet in formula_wb.worksheets:
         value_sheet = value_wb[formula_sheet.title]
@@ -607,7 +647,7 @@ def inspect_workbook(content: bytes, filename: str, document_type: str) -> dict:
                         probe, _ = _safe_formula_value(formula_sheet, value_sheet, row, mapping[probe_field])
                         probes.append(probe)
                 row_text = " ".join(normalize_header(formula_sheet.cell(row, col).value) for col in range(1, min(formula_sheet.max_column, 40) + 1))
-                total_row = not sku and any(word in row_text.split() for word in ("total", "subtotal"))
+                total_row = not sku and any(word in row_text.split() for word in ("total", "subtotal", "fob", "cif"))
                 if (not sku and not any(value not in (None, "") for value in probes)) or total_row:
                     empty_run += 1
                     if empty_run >= 2 and lines:

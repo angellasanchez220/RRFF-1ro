@@ -161,8 +161,12 @@ def _batch_shipment_data(content: bytes, shipment: dict, known: set[str]) -> dic
                        for line in eligible_invoice), Decimal(0))
     pl_profile = inspect_costing_profile(pl_bytes, pl_file["name"], "PL")
     invoice_profile = inspect_costing_profile(inv_bytes, inv_file["name"], "INVOICE")
+    combined_freight_insurance = any(hint.get("includes_insurance") for hint in invoice_profile["expenses"])
     hints: dict[str, dict] = {}
     for hint in pl_profile["expenses"] + invoice_profile["expenses"]:
+        if (combined_freight_insurance and hint["catalogo_id"] == "catalog_seguro_internacional"
+                and hint.get("standard")):
+            continue
         key = hint["catalogo_id"]
         if key not in hints or (hints[key].get("standard") and not hint.get("standard")):
             hints[key] = hint
@@ -339,6 +343,9 @@ async def preview_documents(
     pl_profile = inspect_costing_profile(pl_content, packing_list.filename or "packing-list.xlsx", "PL")
     inv_profile = inspect_costing_profile(invoice_content, invoice.filename or "invoice.xlsx", "INVOICE")
     profile_expenses = pl_profile["expenses"] + inv_profile["expenses"]
+    if any(item.get("includes_insurance") for item in inv_profile["expenses"]):
+        profile_expenses = [item for item in profile_expenses
+                            if item["catalogo_id"] != "catalog_seguro_internacional" or not item.get("standard")]
     invoice_freight = next((item for item in inv_profile["expenses"]
                             if item["catalogo_id"] == "catalog_flete_internacional" and not item.get("standard")), None)
     if invoice_freight:
