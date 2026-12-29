@@ -255,6 +255,12 @@ export async function downloadCosteoXlsx(id) {
   return response.blob();
 }
 
+export async function downloadCosteoCostsXlsx() {
+  const response = await apiFetch(`${BASE}/costeo/costs/export.xlsx`, { headers: authOnlyHeaders() });
+  if (!response.ok) throw new Error('No fue posible exportar los costos por SKU');
+  return response.blob();
+}
+
 
 export async function checkAuth() {
   const res = await fetch(`${BASE}/auth/me`, { headers: authHeaders() });

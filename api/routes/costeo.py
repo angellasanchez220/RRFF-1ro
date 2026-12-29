@@ -1300,6 +1300,61 @@ def current_costs(q: str | None = None, _: dict = Depends(require_authenticated)
         return _inventory_valuation_rows(conn, q)
 
 
+def _costs_workbook(rows: list[dict]) -> Workbook:
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Costos por SKU"
+    columns = [
+        ("SKU", "sku"), ("Producto", "nombre_producto"), ("Código FEMACO", "codigo_femaco"),
+        ("Stock actual (un)", "cantidad_inventario"),
+        ("Stock valorizado (un)", "cantidad_valorizada"),
+        ("Stock pendiente de valorizar (un)", "cantidad_pendiente_valorizar"),
+        ("Estado de valorización", "estado_valorizacion"),
+        ("Fuente del costo", "fuente_costo"),
+        ("Costo vigente unitario (CLP/un)", "costo_vigente"),
+        ("Inventario a costo FEMACO (CLP)", "valor_inventario_costo"),
+        ("Venta unitaria Maestra (CLP/un)", "precio_venta_unitario"),
+        ("Inventario a valor de venta (CLP)", "valor_inventario_venta"),
+        ("Margen potencial (CLP)", "margen_potencial_clp"),
+        ("Margen potencial (% sobre venta)", "margen_potencial_pct"),
+        ("Lotes activos", "lotes_activos"),
+    ]
+    sheet.append([label for label, _ in columns])
+    text_fields = {"sku", "nombre_producto", "codigo_femaco", "estado_valorizacion", "fuente_costo"}
+    for row in rows:
+        sheet.append([row.get(key) if key in text_fields or row.get(key) is None
+                      else Decimal(str(row[key])) for _, key in columns])
+        for col, (_, key) in enumerate(columns, 1):
+            cell = sheet.cell(sheet.max_row, col)
+            if key in text_fields:
+                cell.data_type = "s"  # Un SKU o nombre no debe interpretarse como fórmula.
+            elif cell.value is not None:
+                cell.number_format = '#,##0.00' if key.endswith("_pct") or "costo" in key or "precio" in key or "valor_inventario" in key or "margen_potencial_clp" == key else '#,##0'
+    for cell in sheet[1]:
+        cell.fill = PatternFill("solid", fgColor="2C3E27")
+        cell.font = Font(color="FFFFFF", bold=True)
+        cell.alignment = Alignment(wrap_text=True, vertical="center")
+    sheet.row_dimensions[1].height = 32
+    sheet.freeze_panes = "D2"
+    sheet.auto_filter.ref = sheet.dimensions
+    for col, width in enumerate((19, 48, 19, 19, 21, 29, 24, 25, 25, 29, 28, 29, 25, 28, 15), 1):
+        sheet.column_dimensions[get_column_letter(col)].width = width
+    return book
+
+
+@router.get("/costs/export.xlsx")
+def export_current_costs(_: dict = Depends(require_authenticated)):
+    with engine.connect() as conn:
+        rows = _inventory_valuation_rows(conn)
+    book = _costs_workbook(rows)
+    stream = io.BytesIO()
+    book.save(stream)
+    stream.seek(0)
+    filename = f"Costos_por_SKU_{date.today().isoformat()}.xlsx"
+    return StreamingResponse(stream, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
 def _inventory_valuation_rows(conn, q: str | None = None) -> list[dict]:
     params = {"q": f"%{q}%"} if q else {}
     where = "WHERE (p.sku ILIKE :q OR p.codigo_femaco ILIKE :q OR p.nombre_producto ILIKE :q)" if q else ""
