@@ -149,6 +149,23 @@ export async function previewCosteoDocuments(pl, invoice) {
   return handleResponseJson(await apiFetch(`${BASE}/costeo/preview`, { method: 'POST', headers: authOnlyHeaders(), body: form }), 'No fue posible interpretar los documentos');
 }
 
+export async function previewCosteoBatch(file) {
+  const form = new FormData(); form.append('file', file);
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/batch/preview`, { method: 'POST', headers: authOnlyHeaders(), body: form }), 'No fue posible revisar el ZIP de costeos');
+}
+
+export async function inspectCosteoBatchShipment(token, reference) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/batch/${token}/inspect/${encodeURIComponent(reference)}`, {
+    headers: authHeaders(),
+  }), `No fue posible revisar el envío ${reference}`);
+}
+
+export async function importCosteoBatchShipment(token, reference, baseRate) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/batch/${token}/import`, {
+    method: 'POST', headers: authHeaders(), body: JSON.stringify({ reference, base_rate: baseRate }),
+  }), `No fue posible importar el envío ${reference}`);
+}
+
 export async function createCosteoOperation(body) {
   return handleResponseJson(await apiFetch(`${BASE}/costeo/operations`, { method: 'POST', headers: authHeaders(), body: JSON.stringify(body) }), 'No fue posible crear el costeo');
 }

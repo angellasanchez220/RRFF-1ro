@@ -6,6 +6,7 @@ import {
   createExpenseCatalogItem, createExpenseTemplate,
   deleteCosteoOperation, downloadCosteoXlsx, fetchCosteoOperations, fetchCosteoSummary, fetchCurrentCosts,
   fetchCosteoLines, fetchCosteoOperation, fetchExpenseCatalog, fetchExpenseTemplates, fetchReceivableCosteo, fetchValuedLots, previewCosteoDocuments,
+  importCosteoBatchShipment, inspectCosteoBatchShipment, previewCosteoBatch,
   saveCosteoExpenses, saveCosteoPayments, uploadCosteoDocument,
   updateExpenseCatalogItem, updateExpenseTemplate,
 } from '../api';
@@ -14,7 +15,7 @@ const clpAmount = new Intl.NumberFormat('es-CL', { style: 'currency', currency: 
 const money = { format: value => value === null || value === undefined ? 'No disponible' : `CLP ${clpAmount.format(value)}` };
 const usdAmount = new Intl.NumberFormat('es-CL', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const number = new Intl.NumberFormat('es-CL', { maximumFractionDigits: 4 });
-const TABS = ['Resumen', 'Nuevo costeo', 'Historial', 'Costos por SKU', 'Lotes e inventario', 'Conciliaciones', 'Configuración'];
+const TABS = ['Resumen', 'Nuevo costeo', 'Carga masiva', 'Historial', 'Costos por SKU', 'Lotes e inventario', 'Conciliaciones', 'Configuración'];
 const ACCOUNTING_COST_REFERENCE = [
   ['Gasto arriendo', 142988992, '15,2%'], ['Gasto bancario', 891159, '0,1%'],
   ['Gasto comercial', 529096504, '56,2%'], ['Gasto comunicación', 2759848, '0,3%'],
@@ -122,6 +123,7 @@ export default function Costeo() {
     {loading ? <div className="cost-loading">Actualizando información…</div> : <>
       {tab === 'Resumen' && <Summary summary={summary} operations={operations} onNew={() => { setResumeId(''); setTab('Nuevo costeo'); }} onResume={id => { setResumeId(id); setTab('Nuevo costeo'); }} onDelete={removeOperation} />}
       {tab === 'Nuevo costeo' && <NewCosting key={resumeId || 'new'} resumeId={resumeId} onDone={() => { setResumeId(''); setTab('Historial'); refresh(); }} />}
+      {tab === 'Carga masiva' && <BatchCosting onResume={id => { setResumeId(id); setTab('Nuevo costeo'); }} />}
       {tab === 'Historial' && <Operations rows={operations} onResume={id => { setResumeId(id); setTab('Nuevo costeo'); }} onDelete={removeOperation} />}
       {tab === 'Costos por SKU' && <Costs rows={costs} />}
       {tab === 'Lotes e inventario' && <Lots rows={lots} operations={operations} onSaved={refresh} />}
@@ -171,6 +173,77 @@ function invalidInvoiceRows(lines) { return lines.filter(line => line.en_maestra
 function scopeValues(scope = {}) { if (scope.type === 'container') return scope.containers || []; if (scope.type === 'sku') return scope.skus || []; if (scope.type === 'pl') return scope.document_ids || []; return []; }
 function effectiveExpenseScope(row) { const type = row.scope_type || row.alcance?.type || 'operation'; const values = row.scope_values || scopeValues(row.alcance); const isAgencyStorage = row.catalogo_id === 'catalog_almacenamiento' || row.nombre?.trim().toLocaleLowerCase() === 'almacenamiento agencia'; return type === 'container' && !values.length && isAgencyStorage ? 'operation' : type; }
 function expenseAmountClp(row, effectiveRate) { const amount = row.mode === 'percentage' ? parseLocaleNumber(row.base_porcentaje || 0) * parseLocaleNumber(row.porcentaje || 0) / 100 : parseLocaleNumber(row.monto || 0); return amount * (row.moneda === 'CLP' ? 1 : parseLocaleNumber(row.tipo_cambio || effectiveRate || 0)); }
+
+function BatchCosting({ onResume }) {
+  const [file, setFile] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [rates, setRates] = useState({});
+  const [results, setResults] = useState({});
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState('');
+  const [error, setError] = useState('');
+  const ready = row => row.inspected && !row.errors?.length && Number(row.invoice_total_usd) > 0 && Number(row.sku_count) > 0
+    && !row.existing_operation && (!results[row.reference] || results[row.reference].status === 'ERROR')
+    && parseLocaleNumber(rates[row.reference]) > 0;
+  async function inspectZip() {
+    if (!file) return setError('Selecciona un archivo ZIP.');
+    setBusy(true); setError(''); setPreview(null); setResults({});
+    try {
+      const manifest = await previewCosteoBatch(file);
+      setPreview(manifest); setRates({});
+      for (const [index, row] of manifest.shipments.entries()) {
+        setProgress(`Revisando ${index + 1} de ${manifest.shipments.length}: ${row.reference}`);
+        try {
+          const inspected = await inspectCosteoBatchShipment(manifest.token, row.reference);
+          setPreview(current => ({ ...current, shipments: current.shipments.map(item => item.reference === row.reference ? inspected : item) }));
+        } catch (cause) {
+          setPreview(current => ({ ...current, shipments: current.shipments.map(item => item.reference === row.reference ? { ...item, inspected: true, errors: [cause.message] } : item) }));
+        }
+      }
+      setProgress('Revisión terminada.');
+    }
+    catch (cause) { setError(cause.message); }
+    finally { setBusy(false); }
+  }
+  async function importOne(row) {
+    try {
+      const result = await importCosteoBatchShipment(preview.token, row.reference, parseLocaleNumber(rates[row.reference]));
+      setResults(current => ({ ...current, [row.reference]: result }));
+    } catch (cause) {
+      setResults(current => ({ ...current, [row.reference]: { status: 'ERROR', message: cause.message } }));
+    }
+  }
+  async function importAll() {
+    const rows = preview.shipments.filter(ready);
+    if (!rows.length) return setError('Ingresa un dólar base para los envíos que quieras calcular.');
+    setBusy(true); setError('');
+    for (const [index, row] of rows.entries()) {
+      setProgress(`Procesando ${index + 1} de ${rows.length}: ${row.reference}`);
+      await importOne(row);
+    }
+    setProgress('Carga masiva terminada. Revisa cada resultado.'); setBusy(false);
+  }
+  const rows = preview?.shipments || [];
+  const counted = Object.values(results);
+  return <section className="cost-panel cost-batch">
+    <div className="cost-panel-head"><div><h2>Importar costeos desde ZIP</h2><p>Una carpeta por envío (por ejemplo, 19CL09066), con un Excel de PL y otro de Invoice. Se identifican por sus nombres y se validan por su contenido.</p></div></div>
+    <div className="cost-batch-intro"><label>Archivo ZIP<input type="file" accept=".zip,application/zip" disabled={busy} onChange={event => { setFile(event.target.files?.[0] || null); setPreview(null); setResults({}); }} /></label><button className="cost-primary" disabled={busy || !file} onClick={inspectZip}>{busy && !preview ? 'Revisando…' : 'Revisar envíos'}</button><span>Máximo: 100 MB, 40 envíos. La vista previa dura 24 horas.</span></div>
+    {error && <div className="cost-alert error">{error}</div>}
+    {preview && <><div className="cost-batch-summary"><strong>{rows.length} envíos encontrados</strong><span>{counted.filter(item => item.status === 'ESTIMADO').length} calculados como estimados · {counted.filter(item => item.status === 'REVISAR').length} pendientes de revisión · {counted.filter(item => item.status === 'ERROR').length} fallidos</span><button className="cost-primary" disabled={busy || !rows.some(ready)} onClick={importAll}>{busy ? progress : 'Importar y calcular los preparados'}</button></div>
+      <p className="cost-batch-note">Ingresa el dólar base de cada envío. El costeo aplica × 1,05 y propone los gastos estándar como estimados. Podrás modificar pagos y gastos al abrir la operación. Ningún envío se cierra como definitivo automáticamente.</p>
+      <div className="cost-batch-list">{rows.map(row => { const result = results[row.reference]; const blocked = row.errors?.length || row.existing_operation;
+        return <article className="cost-batch-row" key={row.reference}><div className="cost-batch-row-head"><div><strong>{row.reference}</strong><small>{row.supplier || 'Proveedor por revisar'} · Invoice {row.invoice_reference || 'sin número detectado'}</small></div><span className="cost-reference-status">{result?.status || (row.existing_operation ? `Ya importado · ${row.existing_status}` : row.errors?.length ? 'Revisar archivos' : row.inspected ? 'Preparado' : 'Revisando…')}</span></div>
+          <div className="cost-batch-files">{(row.files || []).map(item => <span key={item.path}>{item.role || 'Sin clasificar'}: {item.name}</span>)}</div>
+          {!row.errors?.length && <div className="cost-batch-values"><span>FOB: <strong>{usd(row.invoice_total_usd)}</strong></span><span>SKU FEMACO: <strong>{row.sku_count}</strong></span><span>Líneas PL: <strong>{row.line_count}</strong></span><span>Fuera de maestra: <strong>{row.excluded_count}</strong></span><span>Datos a corregir: <strong>{row.issues?.length || 0}</strong></span><span>Diferencias PL/Invoice: <strong>{row.discrepancies?.length || 0}</strong></span></div>}
+          {!!row.expense_hints?.length && <details><summary>Gastos propuestos ({row.expense_hints.length})</summary><div className="cost-batch-expenses">{row.expense_hints.map(item => <span key={item.catalogo_id}>{item.nombre}: {item.moneda === 'USD' ? usd(item.monto) : money.format(item.monto)} · {item.standard ? 'estándar estimado' : `documento ${item.document_type}`}</span>)}</div></details>}
+          {!!row.issues?.length && <details><summary>Datos de documento que requieren corrección</summary>{row.issues.slice(0, 12).map((item, index) => <p key={index}>{item.sku || 'Sin SKU'} · {item.document}, fila {item.source_row}: {item.message}</p>)}</details>}
+          {!!row.discrepancies?.length && <details><summary>Diferencias entre PL e Invoice</summary>{row.discrepancies.slice(0, 12).map((item, index) => <p key={index}>{item.sku}: {item.type}</p>)}</details>}
+          {!!row.errors?.length && <div className="cost-alert error">{row.errors.join(' · ')}</div>}
+          {result && <div className={`cost-alert ${result.status === 'ESTIMADO' ? 'success' : 'warning'}`}>{result.message}{result.cost_total_clp != null && ` · Costo estimado ${money.format(result.cost_total_clp)}`}</div>}
+          <div className="cost-batch-row-actions"><label>Dólar base (CLP/USD)<input inputMode="decimal" value={rates[row.reference] || ''} disabled={busy || blocked || result?.operation_id} onChange={event => setRates(current => ({ ...current, [row.reference]: event.target.value }))} placeholder="Ej. 950" /></label><button className="cost-secondary" disabled={busy || !ready(row)} onClick={async () => { setBusy(true); setProgress(`Procesando ${row.reference}`); await importOne(row); setBusy(false); setProgress(''); }}>{result?.status === 'ERROR' ? 'Reintentar' : 'Importar envío'}</button>{(result?.operation_id || row.existing_operation) && <button className="cost-primary" onClick={() => onResume(result?.operation_id || row.existing_operation)}>Abrir costeo</button>}</div>
+        </article>; })}</div>{progress && <p role="status" className="cost-batch-progress">{progress}</p>}</>}
+  </section>;
+}
 
 function NewCosting({ onDone, resumeId = '' }) {
   const [step, setStep] = useState(0); const [pl, setPl] = useState(null); const [invoice, setInvoice] = useState(null);

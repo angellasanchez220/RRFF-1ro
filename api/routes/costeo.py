@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import time
 import uuid
 from datetime import date
 from decimal import Decimal
@@ -19,6 +20,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from api.db import engine
 from api.routes.auth import require_authenticated, require_permission
@@ -37,6 +39,7 @@ from api.services.costing_engine import (
     weighted_exchange_rate,
 )
 from api.services.costing_inventory import receive_costed_inventory
+from api.services.costing_batch import MAX_BATCH_BYTES, read_archive_member, scan_costing_archive
 
 router = APIRouter()
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -86,6 +89,59 @@ def _invoice_total(conn, operation_id: str) -> Decimal:
         WHERE l.operacion_id=:op AND l.tipo_fuente='INVOICE' AND l.activa
           AND EXISTS (SELECT 1 FROM dim_productos p WHERE UPPER(TRIM(p.sku))=UPPER(TRIM(l.sku)) OR UPPER(TRIM(p.codigo_femaco))=UPPER(TRIM(l.sku)))"""), {"op": operation_id}).scalar()
     return Decimal(str(value or 0))
+
+
+def _batch_stage_path(token: str) -> Path:
+    if not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise HTTPException(400, "Identificador de carga masiva inválido")
+    return DOCUMENT_ROOT / "_batch" / f"{token}.zip"
+
+
+def _load_batch_stage(token: str, user: str) -> tuple[bytes, list[dict]]:
+    archive_path = _batch_stage_path(token)
+    manifest_path = archive_path.with_suffix(".json")
+    if not archive_path.is_file() or not manifest_path.is_file():
+        raise HTTPException(404, "La carga masiva no existe; vuelve a subir el ZIP")
+    if time.time() - archive_path.stat().st_mtime > 24 * 3600:
+        raise HTTPException(410, "La vista previa del ZIP expiró; vuelve a subirlo")
+    metadata = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if metadata.get("user") != user:
+        raise HTTPException(403, "Esta carga masiva pertenece a otro usuario")
+    return archive_path.read_bytes(), metadata["shipments"]
+
+
+def _batch_shipment_data(content: bytes, shipment: dict, known: set[str]) -> dict:
+    files = {item["role"]: item for item in shipment["files"]}
+    pl_file, inv_file = files["PL"], files["INVOICE"]
+    pl_bytes = read_archive_member(content, pl_file["path"])
+    inv_bytes = read_archive_member(content, inv_file["path"])
+    pl = inspect_workbook(pl_bytes, pl_file["name"], "PL")
+    invoice = inspect_workbook(inv_bytes, inv_file["name"], "INVOICE")
+    pl_block, invoice_block = select_block(pl), select_block(invoice)
+    for block in (pl_block, invoice_block):
+        for line in block["lines"]:
+            line["en_maestra"] = str(line.get("sku") or "").strip().upper() in known
+    eligible_pl = [line for line in pl_block["lines"] if line["en_maestra"]]
+    eligible_invoice = [line for line in invoice_block["lines"] if line["en_maestra"]]
+    issues = line_validation_issues(eligible_pl, "PL", pl_file["name"]) + line_validation_issues(eligible_invoice, "INVOICE", inv_file["name"])
+    differences = reconcile_documents(eligible_pl, eligible_invoice)
+    invoice_usd = sum((line.get("total_value") or (line.get("unit_price") or Decimal(0)) * (line.get("quantity") or Decimal(0))
+                       for line in eligible_invoice), Decimal(0))
+    pl_profile = inspect_costing_profile(pl_bytes, pl_file["name"], "PL")
+    invoice_profile = inspect_costing_profile(inv_bytes, inv_file["name"], "INVOICE")
+    hints: dict[str, dict] = {}
+    for hint in pl_profile["expenses"] + invoice_profile["expenses"]:
+        key = hint["catalogo_id"]
+        if key not in hints or (hints[key].get("standard") and not hint.get("standard")):
+            hints[key] = hint
+    batch_key = hashlib.sha256(pl_bytes + b"\0" + inv_bytes).hexdigest()
+    return {"files": files, "bytes": {"PL": pl_bytes, "INVOICE": inv_bytes},
+            "blocks": {"PL": pl_block, "INVOICE": invoice_block},
+            "metadata": {**pl["metadata"], **invoice["metadata"]},
+            "sku_count": len({line["sku"] for line in eligible_pl}),
+            "line_count": len(eligible_pl), "excluded_count": len(pl_block["lines"]) - len(eligible_pl),
+            "invoice_total_usd": invoice_usd, "issues": issues, "discrepancies": differences,
+            "expenses": list(hints.values()), "batch_key": batch_key}
 
 
 def _audit(conn, entity: str, entity_id: str, action: str, user: str, detail: Any = None):
@@ -144,6 +200,11 @@ class ExpenseInput(BaseModel):
 
 class CalculateInput(BaseModel):
     exchange_rate: Decimal | None = None
+
+
+class BatchImportInput(BaseModel):
+    reference: str
+    base_rate: Decimal
 
 
 class CloseInput(BaseModel):
@@ -272,6 +333,135 @@ async def preview_documents(
             "femaco_real": {"exchange_hint": pl_profile["exchange_hint"] or inv_profile["exchange_hint"],
                             "expenses": profile_expenses,
                             "purchase_basis": "FOB: líneas del Invoice; el total CIF no se suma de nuevo"}}
+
+
+@router.post("/batch/preview")
+async def preview_costing_batch(file: UploadFile = File(...), payload: dict = Depends(require_permission("can_manage_costeo"))):
+    content = await file.read(MAX_BATCH_BYTES + 1)
+    try:
+        shipments = scan_costing_archive(content)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    token = uuid.uuid4().hex
+    stage = _batch_stage_path(token)
+    stage.parent.mkdir(parents=True, exist_ok=True)
+    for old in stage.parent.glob("*.zip"):
+        if time.time() - old.stat().st_mtime > 24 * 3600:
+            old.unlink(missing_ok=True)
+            old.with_suffix(".json").unlink(missing_ok=True)
+    stage.write_bytes(content)
+    stage.with_suffix(".json").write_text(_json({"user": payload.get("sub", ""), "shipments": [
+        {"reference": item["reference"], "files": item["files"], "errors": item["errors"]} for item in shipments
+    ]}), encoding="utf-8")
+    return {"token": token, "shipments": shipments, "expires_in_hours": 24}
+
+
+@router.get("/batch/{token}/inspect/{reference}")
+def inspect_costing_batch_shipment(token: str, reference: str,
+                                   payload: dict = Depends(require_permission("can_manage_costeo"))):
+    content, shipments = _load_batch_stage(token, payload.get("sub", ""))
+    shipment = next((item for item in shipments if item["reference"] == reference.upper()), None)
+    if not shipment:
+        raise HTTPException(404, "El envío no figura en este ZIP")
+    if shipment["errors"]:
+        return {**shipment, "inspected": True}
+    try:
+        with engine.connect() as conn:
+            known = {str(value).strip().upper() for row in conn.execute(text("SELECT sku,codigo_femaco FROM dim_productos"))
+                     for value in row if value}
+            data = _batch_shipment_data(content, shipment, known)
+            existing = conn.execute(text("SELECT id,estado FROM costeo_operaciones WHERE metadata->>'batch_key'=:key LIMIT 1"),
+                                    {"key": data["batch_key"]}).fetchone()
+    except (ValueError, KeyError) as exc:
+        return {**shipment, "inspected": True, "errors": [f"No se pudieron interpretar los Excel: {exc}"]}
+    return {**shipment, "inspected": True,
+            "supplier": data["metadata"].get("supplier"),
+            "invoice_reference": data["metadata"].get("invoice"),
+            "invoice_total_usd": data["invoice_total_usd"],
+            "sku_count": data["sku_count"], "line_count": data["line_count"],
+            "excluded_count": data["excluded_count"],
+            "issues": data["issues"], "discrepancies": data["discrepancies"],
+            "expense_hints": [{key: hint.get(key) for key in ("catalogo_id", "nombre", "monto", "moneda", "standard", "document_type", "source_cell")}
+                              for hint in data["expenses"]],
+            "existing_operation": existing.id if existing else None,
+            "existing_status": existing.estado if existing else None}
+
+
+@router.post("/batch/{token}/import")
+async def import_costing_batch_shipment(token: str, body: BatchImportInput,
+                                        payload: dict = Depends(require_permission("can_manage_costeo"))):
+    content, shipments = _load_batch_stage(token, payload.get("sub", ""))
+    shipment = next((item for item in shipments if item["reference"] == body.reference.upper()), None)
+    if not shipment:
+        raise HTTPException(404, "El envío no figura en este ZIP")
+    if shipment["errors"]:
+        raise HTTPException(409, "; ".join(shipment["errors"]))
+    if body.base_rate <= 0 or body.base_rate > Decimal("100000"):
+        raise HTTPException(400, "Ingresa un dólar base positivo y válido para este envío")
+    with engine.connect() as conn:
+        known = {str(value).strip().upper() for row in conn.execute(text("SELECT sku,codigo_femaco FROM dim_productos"))
+                 for value in row if value}
+    try:
+        data = _batch_shipment_data(content, shipment, known)
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(409, f"No se pudieron interpretar los Excel: {exc}") from exc
+    if not data["sku_count"] or data["invoice_total_usd"] <= 0:
+        raise HTTPException(409, "El envío no tiene productos FEMACO e importe Invoice válidos")
+    with engine.connect() as conn:
+        existing = conn.execute(text("SELECT id,estado FROM costeo_operaciones WHERE metadata->>'batch_key'=:key LIMIT 1"),
+                                {"key": data["batch_key"]}).fetchone()
+    if existing:
+        return {"reference": shipment["reference"], "operation_id": existing.id,
+                "status": "EXISTENTE", "message": "Estos mismos documentos ya fueron importados"}
+    metadata = data["metadata"]
+    try:
+        operation = create_operation(OperationCreate(proveedor=metadata.get("supplier") or "",
+            referencia=shipment["reference"], moneda_compra="USD",
+            pi_referencias=[metadata["pi"]] if metadata.get("pi") else [],
+            metadata={"costing_profile": "FEMACO_REAL", "batch_key": data["batch_key"],
+                      "batch_folder": shipment["reference"], "exchange_hint": {"base_rate": str(body.base_rate)},
+                      "invoice_reference": metadata.get("invoice")}), payload)
+    except IntegrityError:
+        with engine.connect() as conn:
+            existing = conn.execute(text("SELECT id,estado FROM costeo_operaciones WHERE metadata->>'batch_key'=:key LIMIT 1"),
+                                    {"key": data["batch_key"]}).fetchone()
+        if existing:
+            return {"reference": shipment["reference"], "operation_id": existing.id,
+                    "status": "EXISTENTE", "message": "Estos mismos documentos ya fueron importados"}
+        raise
+    operation_id = operation["id"]
+    document_ids = {}
+    for role in ("PL", "INVOICE"):
+        selected = data["blocks"][role]
+        document = UploadFile(file=io.BytesIO(data["bytes"][role]), filename=data["files"][role]["name"])
+        uploaded = await upload_document(operation_id, role, document, selected["id"], payload)
+        document_ids[role] = uploaded["id"]
+    save_payments(operation_id, [PaymentInput(monto_usd=data["invoice_total_usd"], porcentaje=Decimal("100"),
+        tipo_cambio_base=body.base_rate, factor_margen=Decimal("1.05"), es_estimacion=True,
+        observaciones="Dólar base informado en carga masiva; revisar antes de cierre definitivo")], payload)
+    expenses = [ExpenseInput(catalogo_id=hint["catalogo_id"], nombre=hint["nombre"],
+        monto=hint["monto"], moneda=hint["moneda"],
+        alcance={"type": "pl", "document_ids": [document_ids["PL"]], "allocation_basis": "VOLUME", "source_document": "PL"}
+                if hint["document_type"] == "PL" else
+                {"type": "operation", "allocation_basis": hint.get("allocation_basis", "PURCHASE_VALUE"), "source_document": "INVOICE"},
+        observaciones=("Valor estándar FEMACO estimado; verificar respaldo y monto" if hint.get("standard") else
+                       f"Detectado en {hint.get('filename', '')} · {hint.get('source_sheet', '')}!{hint.get('source_cell', '')}"))
+        for hint in data["expenses"]]
+    if expenses:
+        save_expenses(operation_id, expenses, payload)
+    if data["issues"] or data["discrepancies"]:
+        return {"reference": shipment["reference"], "operation_id": operation_id,
+                "status": "REVISAR", "message": f"Importado como borrador: {len(data['issues'])} datos inválidos y {len(data['discrepancies'])} diferencias documentales"}
+    try:
+        calculation = calculate_operation(operation_id, CalculateInput(), payload)
+        close_operation(operation_id, CloseInput(estado="ESTIMADO"), payload)
+    except (HTTPException, ValueError) as exc:
+        return {"reference": shipment["reference"], "operation_id": operation_id,
+                "status": "REVISAR", "message": str(exc.detail if isinstance(exc, HTTPException) else exc)}
+    return {"reference": shipment["reference"], "operation_id": operation_id,
+            "status": "ESTIMADO", "invoice_total_usd": data["invoice_total_usd"],
+            "cost_total_clp": calculation["total_cost_clp"], "sku_count": data["sku_count"],
+            "message": "Calculado como estimado; revisa gastos y datos antes del cierre definitivo"}
 
 
 @router.post("/operations")

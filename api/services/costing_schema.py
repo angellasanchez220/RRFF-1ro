@@ -23,6 +23,7 @@ def costing_schema_migrations() -> list[str]:
         )
         """,
         "CREATE INDEX IF NOT EXISTS idx_costeo_operaciones_estado ON costeo_operaciones(estado, actualizado_en DESC)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_costeo_operaciones_batch_key ON costeo_operaciones ((metadata->>'batch_key')) WHERE metadata ? 'batch_key'",
         """
         CREATE TABLE IF NOT EXISTS costeo_documentos (
             id TEXT PRIMARY KEY,
