@@ -663,6 +663,20 @@ def save_payments(operation_id: str, payments: list[PaymentInput], payload: dict
     return {"ok": True, **summary}
 
 
+def _normalize_legacy_expense_scope(values: dict) -> dict:
+    scope = values.get("alcance") or {}
+    # Los borradores antiguos podían conservar el alcance inicial del catálogo,
+    # "contenedor", aunque el PL no tuviera contenedores identificados.
+    # El gasto de agencia sin selección se aplica a toda la operación.
+    is_agency_storage = (
+        values.get("catalogo_id") == "catalog_almacenamiento"
+        or str(values.get("nombre") or "").strip().casefold() == "almacenamiento agencia"
+    )
+    if scope.get("type") == "container" and not scope.get("containers") and is_agency_storage:
+        return {**scope, "type": "operation"}
+    return scope
+
+
 @router.put("/operations/{operation_id}/expenses")
 def save_expenses(operation_id: str, expenses: list[ExpenseInput], payload: dict = Depends(require_permission("can_manage_costeo"))):
     user = payload.get("sub", "")
@@ -678,7 +692,8 @@ def save_expenses(operation_id: str, expenses: list[ExpenseInput], payload: dict
                 raise HTTPException(409, f"{values['nombre']}: ingresa un monto fijo o porcentaje válido")
             if percentage > 0 and Decimal(str(values["base_porcentaje"] or 0)) <= 0:
                 raise HTTPException(409, f"{values['nombre']}: el porcentaje requiere una base monetaria válida")
-            scope = values["alcance"] or {}
+            scope = _normalize_legacy_expense_scope(values)
+            values["alcance"] = scope
             scope_type = str(scope.get("type") or "operation")
             if scope_type not in {"operation", "pl", "container", "sku"}:
                 raise HTTPException(409, f"{values['nombre']}: alcance no válido")

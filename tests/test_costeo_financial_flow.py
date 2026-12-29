@@ -5,6 +5,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from openpyxl import load_workbook
 
 os.environ.setdefault("DB_PASS", "test-only")
@@ -16,6 +17,41 @@ from api.routes import costeo
 from api.routes.costeo import _build_operation_workbook, _operation_deletion_impact, _validate_definitive_closure
 from api.routes.upload import _columna_maestra, _parsear_numero_maestra
 from api.services.costing_schema import costing_schema_migrations
+
+
+def test_old_agency_storage_expense_without_container_saves_as_operation(monkeypatch):
+    connection = Mock()
+
+    @contextmanager
+    def transaction():
+        yield connection
+
+    monkeypatch.setattr(costeo, "engine", SimpleNamespace(begin=transaction))
+    expense = costeo.ExpenseInput(
+        catalogo_id="catalog_almacenamiento", nombre="Almacenamiento agencia",
+        monto=Decimal("235980"), moneda="CLP",
+        alcance={"type": "container", "containers": [], "allocation_basis": "PURCHASE_VALUE"},
+    )
+
+    assert costeo.save_expenses("cost_existing", [expense], {"sub": "test-user"}) == {"ok": True}
+    inserted = next(call for call in connection.execute.call_args_list
+                    if str(call.args[0]).strip().startswith("INSERT INTO costeo_gastos"))
+    assert inserted.args[1]["amount"] == Decimal("235980")
+    assert '"type": "operation"' in inserted.args[1]["scope"]
+    assert '"allocation_basis": "PURCHASE_VALUE"' in inserted.args[1]["scope"]
+
+
+def test_container_expense_without_container_still_requires_selection(monkeypatch):
+    connection = Mock()
+
+    @contextmanager
+    def transaction():
+        yield connection
+
+    monkeypatch.setattr(costeo, "engine", SimpleNamespace(begin=transaction))
+    expense = costeo.ExpenseInput(nombre="Almacenaje contenedor específico", monto=Decimal("100"), alcance={"type": "container", "containers": []})
+    with pytest.raises(HTTPException, match="selecciona al menos un contenedor"):
+        costeo.save_expenses("cost_existing", [expense], {"sub": "test-user"})
 
 
 def test_costeo_deletion_reports_inventory_impact_without_blocking():
