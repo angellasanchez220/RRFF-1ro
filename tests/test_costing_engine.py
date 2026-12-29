@@ -126,9 +126,22 @@ def test_femaco_real_pl_document_amounts_take_priority_over_base_values():
     assert by_id["catalog_seguro_internacional"]["monto"] == 700
     assert by_id["catalog_flete_internacional"]["monto"] == 5100
     assert "standard" not in by_id["catalog_seguro_internacional"]
-    assert by_id["catalog_flete_nacional"]["monto"] == Decimal("399000.00")
-    assert by_id["catalog_seguro_carga"]["monto"] == Decimal("315000.00")
+    assert by_id["catalog_flete_nacional"]["monto"] == Decimal("400")
+    assert by_id["catalog_flete_nacional"]["moneda"] == "USD"
+    assert by_id["catalog_seguro_carga"]["monto"] == Decimal("300000") / Decimal("950")
+    assert by_id["catalog_seguro_carga"]["moneda"] == "USD"
     assert by_id["catalog_flete_nacional"]["standard"] is True
+
+
+def test_femaco_real_pl_cost_in_clp_changes_with_dollar():
+    line = [{"id": "a", "sku": "A", "quantity": 10, "volume_total": 1, "total_value": 10}]
+    expense = [{"id": "freight", "name": "Flete nacional PL", "amount": 400,
+                "currency": "USD", "scope": {"allocation_basis": "VOLUME"}}]
+    low = calculate_costs(line, expense, Decimal("950") * Decimal("1.05"))
+    high = calculate_costs(line, expense, Decimal("1000") * Decimal("1.05"))
+    assert low["expenses"]["freight"]["allocated_clp"] == Decimal("399000.00")
+    assert high["expenses"]["freight"]["allocated_clp"] == Decimal("420000.00")
+    assert high["results"][0]["final_unit_cost_clp"] > low["results"][0]["final_unit_cost_clp"]
 
 
 def test_femaco_real_marks_missing_invoice_amounts_as_base_values():

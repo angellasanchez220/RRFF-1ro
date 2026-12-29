@@ -374,10 +374,10 @@ PROFILE_EXPENSE_HEADERS = {
 # Valores base de la hoja de costeo FEMACO 19CL09047D. Se proponen sólo si
 # el concepto no tiene importe en los documentos de la operación actual.
 FEMACO_REAL_PL_STANDARDS = (
-    ("catalog_seguro_internacional", "Seguro internacional", Decimal("600"), "USD"),
-    ("catalog_flete_internacional", "Flete internacional", Decimal("5000"), "USD"),
-    ("catalog_flete_nacional", "Flete nacional", Decimal("380000"), "CLP"),
-    ("catalog_seguro_carga", "Seguro interno", Decimal("300000"), "CLP"),
+    ("catalog_seguro_internacional", "Seguro internacional", Decimal("600"), None),
+    ("catalog_flete_internacional", "Flete internacional", Decimal("5000"), None),
+    ("catalog_flete_nacional", "Flete nacional", Decimal("400"), Decimal("380000")),
+    ("catalog_seguro_carga", "Seguro interno", Decimal("300000") / Decimal("950"), Decimal("300000")),
 )
 FEMACO_REAL_INVOICE_STANDARDS = (
     ("catalog_agencia_aduanas", "Agencia de aduanas", Decimal("235980")),
@@ -470,15 +470,15 @@ def inspect_costing_profile(content: bytes, filename: str, document_type: str) -
                                          "value_source": source, "needs_review": False})
     if document_type.upper() == "PL":
         detected = {item["catalogo_id"] for item in expenses}
-        for catalog_id, name, amount, currency in FEMACO_REAL_PL_STANDARDS:
+        for catalog_id, name, amount_usd, original_clp in FEMACO_REAL_PL_STANDARDS:
             if catalog_id in detected:
                 continue
-            # (CLP / dólar base) × (dólar base × 1,05) = CLP × 1,05.
+            # La hoja de referencia convirtió estos dos CLP a USD con 950.
+            # El monto USD se multiplica por el dólar de cada operación.
             expenses.append({"catalogo_id": catalog_id, "nombre": name,
-                             "monto": amount * Decimal("1.05") if currency == "CLP" else amount,
-                             "moneda": currency, "document_type": "PL", "filename": filename,
+                             "monto": amount_usd, "moneda": "USD", "document_type": "PL", "filename": filename,
                              "standard": True, "needs_review": True,
-                             "monto_origen_clp": amount if currency == "CLP" else None})
+                             "monto_origen_clp": original_clp})
     elif document_type.upper() == "INVOICE":
         detected = {item["catalogo_id"] for item in expenses}
         for catalog_id, name, amount in FEMACO_REAL_INVOICE_STANDARDS:

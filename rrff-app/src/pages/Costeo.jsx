@@ -52,11 +52,8 @@ function detectedFemacoExpenses(catalog, hints = []) {
   for (const hint of hints) {
     const index = rows.findIndex(row => row.catalogo_id === hint.catalogo_id && !row.enabled);
     const existing = index >= 0 ? rows[index] : { nombre: hint.nombre, categoria: 'Otros', incorporable: true, scope_type: 'operation', scope_values: [], alcance: {} };
-    const originalClp = parseLocaleNumber(hint.monto_origen_clp);
-    const hasClpOrigin = hint.monto_origen_clp !== null && hint.monto_origen_clp !== undefined && originalClp > 0;
     const row = { ...existing, catalogo_id: index >= 0 ? hint.catalogo_id : null, nombre: hint.nombre,
-      enabled: true, mode: 'fixed', monto: hasClpOrigin ? originalClp * FEMACO_RATE_FACTOR : hint.monto,
-      moneda: hasClpOrigin ? 'CLP' : hint.moneda, porcentaje: '', base_porcentaje: '',
+      enabled: true, mode: 'fixed', monto: hint.monto, moneda: hint.moneda, porcentaje: '', base_porcentaje: '',
       tipo_cambio: '', allocation_basis: hint.allocation_basis || (hint.document_type === 'INVOICE' ? 'PURCHASE_VALUE' : 'VOLUME'),
       source_hint: hint, source_document: hint.document_type,
       observaciones: hint.standard ? `Valor base FEMACO 19CL09047D; no figura en el ${hint.document_type} actual. Revisar para esta operación.`
