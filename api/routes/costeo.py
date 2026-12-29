@@ -82,7 +82,9 @@ def _rowdict(row) -> dict:
 
 
 def _invoice_total(conn, operation_id: str) -> Decimal:
-    value = conn.execute(text("SELECT COALESCE(SUM(valor_total),0) FROM costeo_lineas WHERE operacion_id=:op AND tipo_fuente='INVOICE' AND activa"), {"op": operation_id}).scalar()
+    value = conn.execute(text("""SELECT COALESCE(SUM(l.valor_total),0) FROM costeo_lineas l
+        WHERE l.operacion_id=:op AND l.tipo_fuente='INVOICE' AND l.activa
+          AND EXISTS (SELECT 1 FROM dim_productos p WHERE UPPER(TRIM(p.sku))=UPPER(TRIM(l.sku)) OR UPPER(TRIM(p.codigo_femaco))=UPPER(TRIM(l.sku)))"""), {"op": operation_id}).scalar()
     return Decimal(str(value or 0))
 
 
@@ -255,10 +257,18 @@ async def preview_documents(
                            if item["catalogo_id"] == "catalog_flete_internacional" and not item.get("standard")), None)
         profile_expenses.append(pl_freight or invoice_freight)
     pl_block, invoice_block = select_block(pl), select_block(inv)
+    with engine.connect() as conn:
+        master = conn.execute(text("SELECT sku,codigo_femaco FROM dim_productos")).fetchall()
+    known = {str(value).strip().upper() for row in master for value in row if value}
+    for block in (pl_block, invoice_block):
+        for line in block["lines"]:
+            line["en_maestra"] = bool(line.get("sku") and str(line["sku"]).strip().upper() in known)
+    eligible_pl = [line for line in pl_block["lines"] if line["en_maestra"]]
+    eligible_invoice = [line for line in invoice_block["lines"] if line["en_maestra"]]
     return {"packing_list": pl, "invoice": inv,
             "suggested": {"pl_block_id": pl_block["id"], "invoice_block_id": invoice_block["id"]},
             "validation_issues": pl_block.get("validation_issues", []) + invoice_block.get("validation_issues", []),
-            "discrepancies": reconcile_documents(pl_block["lines"], invoice_block["lines"]),
+            "discrepancies": reconcile_documents(eligible_pl, eligible_invoice),
             "femaco_real": {"exchange_hint": pl_profile["exchange_hint"] or inv_profile["exchange_hint"],
                             "expenses": profile_expenses,
                             "purchase_basis": "FOB: líneas del Invoice; el total CIF no se suma de nuevo"}}
@@ -342,17 +352,15 @@ def _refresh_discrepancies(operation_id: str):
         conn.execute(text("""
             UPDATE costeo_lineas l SET codigo_femaco=COALESCE(l.codigo_femaco,p.codigo_femaco),
                 descripcion_es=COALESCE(NULLIF(l.descripcion_es,''),p.nombre_producto)
-            FROM dim_productos p WHERE l.operacion_id=:op AND (p.sku=l.sku OR p.codigo_femaco=l.sku)
+            FROM dim_productos p WHERE l.operacion_id=:op AND (UPPER(TRIM(p.sku))=UPPER(TRIM(l.sku)) OR UPPER(TRIM(p.codigo_femaco))=UPPER(TRIM(l.sku)))
         """), {"op": operation_id})
-        rows = conn.execute(text("SELECT tipo_fuente,sku,codigo_femaco,cantidad,valor_total,volumen_total,datos_originales,datos_corregidos FROM costeo_lineas WHERE operacion_id=:op AND activa"), {"op": operation_id}).fetchall()
-        pl = [normalize_costing_line(_rowdict(row)) for row in rows if row.tipo_fuente == "PL"]
-        inv = [normalize_costing_line(_rowdict(row)) for row in rows if row.tipo_fuente == "INVOICE"]
-        discrepancies = reconcile_documents(pl, inv) if pl and inv else []
-        master_checked = set()
-        for item in pl:
-            if item["sku"] not in master_checked and not item.get("codigo_femaco"):
-                discrepancies.append({"sku": item["sku"], "type": "NOT_IN_MASTER", "pl": item, "invoice": {}, "blocking": True})
-            master_checked.add(item["sku"])
+        rows = conn.execute(text("""SELECT l.tipo_fuente,l.sku,l.codigo_femaco,l.cantidad,l.valor_total,l.volumen_total,
+            l.datos_originales,l.datos_corregidos,
+            EXISTS (SELECT 1 FROM dim_productos p WHERE UPPER(TRIM(p.sku))=UPPER(TRIM(l.sku)) OR UPPER(TRIM(p.codigo_femaco))=UPPER(TRIM(l.sku))) AS en_maestra
+            FROM costeo_lineas l WHERE l.operacion_id=:op AND l.activa"""), {"op": operation_id}).fetchall()
+        pl = [normalize_costing_line(_rowdict(row)) for row in rows if row.tipo_fuente == "PL" and row.en_maestra]
+        inv = [normalize_costing_line(_rowdict(row)) for row in rows if row.tipo_fuente == "INVOICE" and row.en_maestra]
+        discrepancies = reconcile_documents(pl, inv) if pl or inv else []
         conn.execute(text("DELETE FROM costeo_discrepancias WHERE operacion_id=:op AND NOT resuelta"), {"op": operation_id})
         for item in discrepancies:
             conn.execute(text("INSERT INTO costeo_discrepancias(id,operacion_id,sku,tipo,detalle,bloqueante) VALUES (:id,:op,:sku,:type,CAST(:detail AS JSONB),TRUE)"), {"id": _id("disc"), "op": operation_id, "sku": item["sku"], "type": item["type"], "detail": _json(item)})
@@ -378,6 +386,8 @@ def list_operations(status: str | None = None, q: str | None = None, _: dict = D
 
 @router.get("/operations/{operation_id}")
 def get_operation(operation_id: str, _: dict = Depends(require_authenticated)):
+    # Reevalúa borradores guardados antes de excluir artículos de otra bodega.
+    _refresh_discrepancies(operation_id)
     with engine.connect() as conn:
         operation = conn.execute(text("SELECT * FROM costeo_operaciones WHERE id=:id"), {"id": operation_id}).fetchone()
         if not operation:
@@ -540,7 +550,8 @@ def list_operation_lines(operation_id: str, source: str | None = None, _: dict =
         params["source"] = source.upper()
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
-            SELECT l.*,d.nombre_original AS documento_origen
+            SELECT l.*,d.nombre_original AS documento_origen,
+                   EXISTS (SELECT 1 FROM dim_productos p WHERE UPPER(TRIM(p.sku))=UPPER(TRIM(l.sku)) OR UPPER(TRIM(p.codigo_femaco))=UPPER(TRIM(l.sku))) AS en_maestra
             FROM costeo_lineas l LEFT JOIN costeo_documentos d ON d.id=l.documento_id
             WHERE l.operacion_id=:op AND l.activa{clause}
             ORDER BY l.tipo_fuente,l.hoja,l.fila_origen,l.id
@@ -704,7 +715,8 @@ def _calculation_data(operation_id: str, explicit_rate: Decimal | None = None) -
     _refresh_discrepancies(operation_id)
     with engine.connect() as conn:
         rows = conn.execute(text("""
-            SELECT l.*,d.nombre_original AS documento_origen
+            SELECT l.*,d.nombre_original AS documento_origen,
+                   EXISTS (SELECT 1 FROM dim_productos p WHERE UPPER(TRIM(p.sku))=UPPER(TRIM(l.sku)) OR UPPER(TRIM(p.codigo_femaco))=UPPER(TRIM(l.sku))) AS en_maestra
             FROM costeo_lineas l LEFT JOIN costeo_documentos d ON d.id=l.documento_id
             WHERE l.operacion_id=:op AND l.tipo_fuente IN ('PL','INVOICE') AND l.activa
             ORDER BY l.tipo_fuente,l.fila_origen,l.id
@@ -719,7 +731,10 @@ def _calculation_data(operation_id: str, explicit_rate: Decimal | None = None) -
             WHERE v.estado='DEFINITIVO' AND v.operacion_id<>:op
             ORDER BY r.sku,v.creado_en DESC
         """), {"op": operation_id}).fetchall()
-    persisted = [_rowdict(row) for row in rows]
+    excluded = [_rowdict(row) for row in rows if not row.en_maestra]
+    persisted = [_rowdict(row) for row in rows if row.en_maestra]
+    if not any(row["tipo_fuente"] == "PL" for row in persisted):
+        raise HTTPException(409, "No hay productos del Packing List asociados a la maestra FEMACO para costear")
     calculation_lines = prepare_calculation_lines(
         [row for row in persisted if row["tipo_fuente"] == "PL"],
         [row for row in persisted if row["tipo_fuente"] == "INVOICE"],
@@ -749,6 +764,10 @@ def _calculation_data(operation_id: str, explicit_rate: Decimal | None = None) -
         result["cost_variation_clp"] = result["final_unit_cost_clp"] - last if last is not None else None
         result["cost_variation_percentage"] = (result["final_unit_cost_clp"] - last) / last * Decimal("100") if last else None
     calculation.update({
+        "excluded_lines": [{"sku": row.get("sku"), "description": row.get("descripcion_es") or row.get("descripcion_en"),
+                            "source": row.get("tipo_fuente"), "source_row": row.get("fila_origen"),
+                            "document": row.get("documento_origen"), "quantity": row.get("cantidad")}
+                           for row in excluded],
         "operation": _rowdict(operation) if operation else {},
         "documents": [_rowdict(row) for row in documents],
         "payment_summary": payment_summary,
