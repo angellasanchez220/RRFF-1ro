@@ -55,6 +55,7 @@ function detectedFemacoExpenses(catalog, hints = []) {
     const row = { ...existing, catalogo_id: index >= 0 ? hint.catalogo_id : null, nombre: hint.nombre,
       enabled: true, mode: 'fixed', monto: hint.monto, moneda: hint.moneda, porcentaje: '', base_porcentaje: '',
       tipo_cambio: '', allocation_basis: hint.allocation_basis || (hint.document_type === 'INVOICE' ? 'PURCHASE_VALUE' : 'VOLUME'),
+      scope_type: 'operation', scope_values: [], alcance: {},
       source_hint: hint, source_document: hint.document_type,
       observaciones: hint.standard ? `Valor base FEMACO 19CL09047D; no figura en el ${hint.document_type} actual. Revisar para esta operación.`
         : `Detectado en ${hint.filename || hint.document_type} · ${hint.source_sheet}!${hint.source_cell}. Revisar respaldo.`,
@@ -64,7 +65,7 @@ function detectedFemacoExpenses(catalog, hints = []) {
   }
   return rows;
 }
-function catalogExpense(item, enabled = false) { const config = item.configuracion || {}; return { catalogo_id: item.id, nombre: item.nombre, categoria: item.categoria || 'Otros', enabled, mode: config.mode || (Number(config.porcentaje) > 0 ? 'percentage' : 'fixed'), monto: config.monto ?? '', porcentaje: config.porcentaje ?? '', base_porcentaje: config.base_porcentaje ?? '', base_descripcion: config.base_descripcion || '', moneda: config.moneda || 'CLP', tipo_cambio: config.tipo_cambio ?? '', incorporable: config.incorporable !== false, allocation_basis: config.allocation_basis || 'VOLUME', scope_type: config.scope_type || 'operation', scope_values: [], alcance: {}, observaciones: config.observaciones || '', respaldo: null }; }
+function catalogExpense(item, enabled = false) { const config = item.configuracion || {}; return { catalogo_id: item.id, nombre: item.nombre, categoria: item.categoria || 'Otros', enabled, mode: config.mode || (Number(config.porcentaje) > 0 ? 'percentage' : 'fixed'), monto: config.monto ?? '', porcentaje: config.porcentaje ?? '', base_porcentaje: config.base_porcentaje ?? '', base_descripcion: config.base_descripcion || '', moneda: config.moneda || 'CLP', tipo_cambio: config.tipo_cambio ?? '', incorporable: config.incorporable !== false, allocation_basis: config.allocation_basis || 'VOLUME', scope_type: 'operation', suggested_scope_type: config.scope_type || 'operation', scope_values: [], alcance: {}, observaciones: config.observaciones || '', respaldo: null }; }
 function mergeCatalogExpenses(catalog, saved = []) { const savedByCatalog = new Map(saved.filter(row => row.catalogo_id).map(row => [row.catalogo_id, { ...row, enabled: true }])); const rows = catalog.map(item => savedByCatalog.get(item.id) || catalogExpense(item)); const custom = saved.filter(row => !row.catalogo_id).map(row => ({ ...row, enabled: true })); return [...rows, ...custom]; }
 function catalogDefaultLabel(config = {}) { if (config.mode === 'percentage' && Number(config.porcentaje) > 0) return `${number.format(config.porcentaje)}% sobre ${config.base_descripcion || 'base por definir'}`; if (Number(config.monto) > 0) return config.moneda === 'USD' ? usd(config.monto) : money.format(config.monto); return 'Sin monto automático'; }
 
