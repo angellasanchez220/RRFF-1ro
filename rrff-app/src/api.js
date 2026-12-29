@@ -149,9 +149,21 @@ export async function previewCosteoDocuments(pl, invoice) {
   return handleResponseJson(await apiFetch(`${BASE}/costeo/preview`, { method: 'POST', headers: authOnlyHeaders(), body: form }), 'No fue posible interpretar los documentos');
 }
 
-export async function previewCosteoBatch(file) {
-  const form = new FormData(); form.append('file', file);
-  return handleResponseJson(await apiFetch(`${BASE}/costeo/batch/preview`, { method: 'POST', headers: authOnlyHeaders(), body: form }), 'No fue posible revisar el ZIP de costeos');
+export async function previewCosteoBatch(file, onProgress = () => {}) {
+  const chunkSize = 256 * 1024;
+  if (!file.size || file.size > 100 * 1024 * 1024) throw new Error('El ZIP debe tener entre 1 byte y 100 MB.');
+  const uploadId = crypto.randomUUID().replaceAll('-', '');
+  const total = Math.ceil(file.size / chunkSize);
+  for (let index = 0; index < total; index += 1) {
+    const chunk = file.slice(index * chunkSize, Math.min(file.size, (index + 1) * chunkSize));
+    await handleResponseJson(await apiFetch(`${BASE}/costeo/batch/chunks/${uploadId}/part/${index}?total=${total}`, {
+      method: 'POST', headers: { ...authOnlyHeaders(), 'Content-Type': 'application/octet-stream' }, body: chunk,
+    }), `No fue posible subir la parte ${index + 1} de ${total}`);
+    onProgress(index + 1, total);
+  }
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/batch/chunks/${uploadId}/complete`, {
+    method: 'POST', headers: authHeaders(),
+  }), 'No fue posible revisar el ZIP de costeos');
 }
 
 export async function inspectCosteoBatchShipment(token, reference) {

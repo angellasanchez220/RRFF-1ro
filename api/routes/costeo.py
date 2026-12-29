@@ -13,7 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -46,6 +46,8 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DOCUMENT_ROOT = Path(os.getenv("COSTEO_DOCUMENT_DIR", ROOT / "data" / "costeo" / "documentos"))
 ALLOWED_EXTENSIONS = {".xlsx", ".xls", ".pdf", ".png", ".jpg", ".jpeg", ".doc", ".docx"}
 MAX_FILE_BYTES = int(os.getenv("COSTEO_MAX_FILE_BYTES", str(30 * 1024 * 1024)))
+BATCH_CHUNK_BYTES = 256 * 1024
+MAX_BATCH_CHUNKS = (MAX_BATCH_BYTES + BATCH_CHUNK_BYTES - 1) // BATCH_CHUNK_BYTES
 
 
 def _id(prefix: str) -> str:
@@ -95,6 +97,36 @@ def _batch_stage_path(token: str) -> Path:
     if not re.fullmatch(r"[a-f0-9]{32}", token):
         raise HTTPException(400, "Identificador de carga masiva inválido")
     return DOCUMENT_ROOT / "_batch" / f"{token}.zip"
+
+
+def _batch_parts_path(token: str) -> Path:
+    _batch_stage_path(token)  # valida el identificador antes de construir la ruta
+    return DOCUMENT_ROOT / "_batch" / "parts" / token
+
+
+def _batch_parts_metadata(path: Path) -> dict:
+    metadata_file = path / "upload.json"
+    if not metadata_file.is_file():
+        raise HTTPException(404, "La carga por partes no existe; vuelve a seleccionar el ZIP")
+    return json.loads(metadata_file.read_text(encoding="utf-8"))
+
+
+def _remove_expired_batch_parts(root: Path) -> None:
+    if not root.is_dir():
+        return
+    for folder in root.iterdir():
+        if (not folder.is_dir() or folder.is_symlink()
+                or not re.fullmatch(r"[a-f0-9]{32}", folder.name)
+                or time.time() - folder.stat().st_mtime <= 24 * 3600):
+            continue
+        for part in folder.glob("*.part"):
+            if re.fullmatch(r"\d{4}\.part", part.name) and not part.is_symlink():
+                part.unlink(missing_ok=True)
+        (folder / "upload.json").unlink(missing_ok=True)
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
 
 
 def _load_batch_stage(token: str, user: str) -> tuple[bytes, list[dict]]:
@@ -335,9 +367,7 @@ async def preview_documents(
                             "purchase_basis": "FOB: líneas del Invoice; el total CIF no se suma de nuevo"}}
 
 
-@router.post("/batch/preview")
-async def preview_costing_batch(file: UploadFile = File(...), payload: dict = Depends(require_permission("can_manage_costeo"))):
-    content = await file.read(MAX_BATCH_BYTES + 1)
+def _prepare_costing_batch(content: bytes, user: str) -> dict:
     try:
         shipments = scan_costing_archive(content)
     except ValueError as exc:
@@ -350,10 +380,69 @@ async def preview_costing_batch(file: UploadFile = File(...), payload: dict = De
             old.unlink(missing_ok=True)
             old.with_suffix(".json").unlink(missing_ok=True)
     stage.write_bytes(content)
-    stage.with_suffix(".json").write_text(_json({"user": payload.get("sub", ""), "shipments": [
+    stage.with_suffix(".json").write_text(_json({"user": user, "shipments": [
         {"reference": item["reference"], "files": item["files"], "errors": item["errors"]} for item in shipments
     ]}), encoding="utf-8")
     return {"token": token, "shipments": shipments, "expires_in_hours": 24}
+
+
+@router.post("/batch/preview")
+async def preview_costing_batch(file: UploadFile = File(...), payload: dict = Depends(require_permission("can_manage_costeo"))):
+    content = await file.read(MAX_BATCH_BYTES + 1)
+    return _prepare_costing_batch(content, payload.get("sub", ""))
+
+
+@router.post("/batch/chunks/{token}/complete")
+def complete_costing_batch_chunks(token: str, payload: dict = Depends(require_permission("can_manage_costeo"))):
+    folder = _batch_parts_path(token)
+    metadata = _batch_parts_metadata(folder)
+    if metadata["user"] != payload.get("sub", ""):
+        raise HTTPException(403, "La carga por partes pertenece a otro usuario")
+    if time.time() - metadata["created_at"] > 24 * 3600:
+        raise HTTPException(410, "La carga por partes expiró; vuelve a subir el ZIP")
+    parts = []
+    total_size = 0
+    for index in range(metadata["total_parts"]):
+        part = folder / f"{index:04d}.part"
+        if not part.is_file():
+            raise HTTPException(409, f"Falta la parte {index + 1} de {metadata['total_parts']}")
+        data = part.read_bytes()
+        total_size += len(data)
+        if len(data) > BATCH_CHUNK_BYTES or total_size > MAX_BATCH_BYTES:
+            raise HTTPException(413, "El ZIP supera el tamaño permitido")
+        parts.append(data)
+    result = _prepare_costing_batch(b"".join(parts), payload.get("sub", ""))
+    for index in range(metadata["total_parts"]):
+        (folder / f"{index:04d}.part").unlink()
+    (folder / "upload.json").unlink()
+    folder.rmdir()
+    return result
+
+
+@router.post("/batch/chunks/{token}/part/{index}")
+async def upload_costing_batch_chunk(token: str, index: int, total: int, request: Request,
+                                     payload: dict = Depends(require_permission("can_manage_costeo"))):
+    if not 1 <= total <= MAX_BATCH_CHUNKS or not 0 <= index < total:
+        raise HTTPException(400, "Número de fragmento inválido")
+    content = await request.body()
+    if not content or len(content) > BATCH_CHUNK_BYTES:
+        raise HTTPException(413, "El fragmento supera 256 KB")
+    folder = _batch_parts_path(token)
+    if index == 0 and not (folder / "upload.json").is_file():
+        _remove_expired_batch_parts(folder.parent)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "upload.json").write_text(_json({"user": payload.get("sub", ""),
+                                                   "total_parts": total, "created_at": time.time()}), encoding="utf-8")
+    metadata = _batch_parts_metadata(folder)
+    if metadata["user"] != payload.get("sub", "") or metadata["total_parts"] != total:
+        raise HTTPException(403, "Esta carga por partes no coincide con el usuario o el ZIP inicial")
+    if time.time() - metadata["created_at"] > 24 * 3600:
+        raise HTTPException(410, "La carga por partes expiró; vuelve a subir el ZIP")
+    part = folder / f"{index:04d}.part"
+    if part.is_file() and part.read_bytes() != content:
+        raise HTTPException(409, "El fragmento ya fue enviado con otro contenido")
+    part.write_bytes(content)
+    return {"ok": True, "part": index + 1, "total": total}
 
 
 @router.get("/batch/{token}/inspect/{reference}")

@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 from openpyxl import Workbook
 from fastapi import UploadFile
+from starlette.requests import Request
 
 os.environ.setdefault("DB_PASS", "test-only")
 
@@ -104,6 +105,33 @@ def test_batch_preview_stages_zip_and_reports_financial_inputs(monkeypatch, tmp_
     assert row["invoice_total_usd"] == Decimal("20")
     assert row["issues"] == [] and row["discrepancies"] == []
     assert (tmp_path / "_batch" / f"{response['token']}.zip").is_file()
+
+
+def test_chunked_zip_upload_accepts_archive_larger_than_proxy_request_limit(monkeypatch, tmp_path):
+    monkeypatch.setattr(costeo, "DOCUMENT_ROOT", tmp_path)
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as archive:
+        archive.writestr("19CL09066/packing_list.xlsx", make_workbook("PL"))
+        archive.writestr("19CL09066/commercial_invoice.xlsx", make_workbook("INVOICE"))
+        archive.writestr("19CL09066/support.bin", os.urandom(1200000))
+    content = output.getvalue()
+    assert len(content) > 1024 * 1024
+    size = costeo.BATCH_CHUNK_BYTES
+    total = (len(content) + size - 1) // size
+    token = "c" * 32
+    for index in range(total):
+        chunk = content[index * size:(index + 1) * size]
+
+        async def receive(data=chunk):
+            return {"type": "http.request", "body": data, "more_body": False}
+
+        request = Request({"type": "http", "method": "POST", "path": "/"}, receive=receive)
+        result = asyncio.run(costeo.upload_costing_batch_chunk(token, index, total, request, {"sub": "controller"}))
+        assert result["part"] == index + 1
+    preview = costeo.complete_costing_batch_chunks(token, {"sub": "controller"})
+    assert preview["shipments"][0]["reference"] == "19CL09066"
+    assert (tmp_path / "_batch" / f"{preview['token']}.zip").read_bytes() == content
+    assert not (tmp_path / "_batch" / "parts" / token).exists()
 
 
 def test_batch_import_uses_per_shipment_rate_and_leaves_estimated_version(monkeypatch, tmp_path):

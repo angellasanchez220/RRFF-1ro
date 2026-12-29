@@ -189,7 +189,7 @@ function BatchCosting({ onResume }) {
     if (!file) return setError('Selecciona un archivo ZIP.');
     setBusy(true); setError(''); setPreview(null); setResults({});
     try {
-      const manifest = await previewCosteoBatch(file);
+      const manifest = await previewCosteoBatch(file, (part, total) => setProgress(`Subiendo ZIP: parte ${part} de ${total}`));
       setPreview(manifest); setRates({});
       for (const [index, row] of manifest.shipments.entries()) {
         setProgress(`Revisando ${index + 1} de ${manifest.shipments.length}: ${row.reference}`);
