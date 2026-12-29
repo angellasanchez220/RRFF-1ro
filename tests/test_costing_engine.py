@@ -11,6 +11,7 @@ from api.services.costing_engine import (
     consume_fifo,
     inventory_valuation,
     inspect_workbook,
+    inspect_costing_profile,
     line_validation_issues,
     normalize_costing_line,
     normalize_line_correction,
@@ -107,6 +108,35 @@ def test_manual_costeo_still_uses_volume_by_default():
     rows = {row["sku"]: row for row in result["results"]}
     assert rows["A"]["expense_allocations"]["common"] == Decimal("300.00")
     assert rows["B"]["expense_allocations"]["common"] == Decimal("100.00")
+
+
+def test_femaco_real_pl_standards_fill_only_missing_document_amounts():
+    wb = Workbook()
+    ws = wb.active
+    ws["M3"], ws["N3"], ws["O3"] = 950, 1.05, 997.5
+    ws["B8"], ws["E8"], ws["G8"], ws["K8"] = "Item no.", "Qty", "CTN.", "Volume"
+    ws["M8"], ws["N8"] = "Seguro", "Flete internacional"
+    ws["M7"], ws["N7"] = 700, 5100
+    ws["B9"], ws["E9"], ws["G9"], ws["K9"] = "A", 10, 2, 1
+    stream = io.BytesIO()
+    wb.save(stream)
+    result = inspect_costing_profile(stream.getvalue(), "pl.xlsx", "PL")
+    by_id = {item["catalogo_id"]: item for item in result["expenses"]}
+    assert len(by_id) == 4
+    assert by_id["catalog_seguro_internacional"]["monto"] == 700
+    assert by_id["catalog_flete_internacional"]["monto"] == 5100
+    assert "standard" not in by_id["catalog_seguro_internacional"]
+    assert by_id["catalog_flete_nacional"]["monto"] == Decimal("399000.00")
+    assert by_id["catalog_seguro_carga"]["monto"] == Decimal("315000.00")
+    assert by_id["catalog_flete_nacional"]["standard"] is True
+
+
+def test_femaco_real_does_not_invent_missing_invoice_expenses():
+    wb = Workbook()
+    stream = io.BytesIO()
+    wb.save(stream)
+    result = inspect_costing_profile(stream.getvalue(), "invoice.xlsx", "INVOICE")
+    assert result["expenses"] == []
 
 
 def test_container_scope_only_allocates_to_eligible_lines():

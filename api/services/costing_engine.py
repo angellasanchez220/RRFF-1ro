@@ -371,6 +371,15 @@ PROFILE_EXPENSE_HEADERS = {
     },
 }
 
+# Referencia aprobada del PL 19CL09047D. Sólo se propone cuando el PL nuevo
+# no trae el concepto; los importes presentes en el documento prevalecen.
+FEMACO_REAL_PL_STANDARDS = (
+    ("catalog_seguro_internacional", "Seguro internacional", Decimal("600"), "USD"),
+    ("catalog_flete_internacional", "Flete internacional", Decimal("5000"), "USD"),
+    ("catalog_flete_nacional", "Flete nacional", Decimal("380000"), "CLP"),
+    ("catalog_seguro_carga", "Seguro interno", Decimal("300000"), "CLP"),
+)
+
 
 def _profile_exchange_hint(formula_sheet, value_sheet) -> dict | None:
     """Reconoce la terna dólar base, factor y dólar de costeo, sin fijar columnas."""
@@ -437,6 +446,18 @@ def inspect_costing_profile(content: bytes, filename: str, document_type: str) -
         value_sheet = values[sheet.title]
         exchange = exchange or _profile_exchange_hint(sheet, value_sheet)
         expenses.extend({**hint, "filename": filename} for hint in _profile_expense_hints(sheet, value_sheet, document_type))
+    if document_type.upper() == "PL":
+        detected = {item["catalogo_id"] for item in expenses}
+        for catalog_id, name, amount, currency in FEMACO_REAL_PL_STANDARDS:
+            if catalog_id in detected:
+                continue
+            # (CLP / dólar base) × (dólar base × 1,05) = CLP × 1,05.
+            # Así el estándar en CLP no depende de un dólar de otro embarque.
+            expenses.append({"catalogo_id": catalog_id, "nombre": name,
+                             "monto": amount * Decimal("1.05") if currency == "CLP" else amount,
+                             "moneda": currency, "document_type": "PL", "filename": filename,
+                             "standard": True, "needs_review": True,
+                             "monto_origen_clp": amount if currency == "CLP" else None})
     return {"filename": filename, "exchange_hint": exchange, "expenses": expenses}
 
 
