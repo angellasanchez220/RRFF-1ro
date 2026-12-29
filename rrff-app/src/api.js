@@ -178,6 +178,12 @@ export async function importCosteoBatchShipment(token, reference, baseRate, rece
   }), `No fue posible importar el envío ${reference}`);
 }
 
+export async function finalizeCosteoBatch(operationIds) {
+  return handleResponseJson(await apiFetch(`${BASE}/costeo/batch/finalize`, {
+    method: 'POST', headers: authHeaders(), body: JSON.stringify({ operation_ids: operationIds }),
+  }), 'No fue posible calcular los costeos seleccionados');
+}
+
 export async function createCosteoOperation(body) {
   return handleResponseJson(await apiFetch(`${BASE}/costeo/operations`, { method: 'POST', headers: authHeaders(), body: JSON.stringify(body) }), 'No fue posible crear el costeo');
 }

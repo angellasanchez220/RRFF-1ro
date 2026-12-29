@@ -268,3 +268,33 @@ def test_receivable_prefills_batch_receipt_date_without_creating_lots(monkeypatc
     response = costeo.get_receivable("cost_batch", {"sub": "controller"})
     assert response["fecha_recepcion_sugerida"] == "2026-12-03"
     assert response["lines"] == []
+
+
+def test_bulk_finalization_closes_selected_once_and_reports_individual_failures(monkeypatch):
+    operations = {
+        "a": SimpleNamespace(referencia="19CL09057B", estado="ESTIMADO", batch_key="key_a"),
+        "b": SimpleNamespace(referencia="19CL09061A", estado="BORRADOR", batch_key="key_b"),
+        "c": SimpleNamespace(referencia="manual", estado="BORRADOR", batch_key=None),
+    }
+    connection = Mock()
+    connection.execute.side_effect = lambda statement, params: Mock(fetchone=Mock(return_value=operations.get(params["id"])))
+
+    @contextmanager
+    def connect():
+        yield connection
+
+    monkeypatch.setattr(costeo, "engine", SimpleNamespace(connect=connect))
+    closed = []
+    def close(operation_id, body, user):
+        closed.append(operation_id)
+        assert body.estado == "DEFINITIVO"
+        if operation_id == "b":
+            raise costeo.HTTPException(409, "Datos del PL por corregir")
+        return {"version_id": "version_a"}
+    monkeypatch.setattr(costeo, "close_operation", close)
+    response = costeo.finalize_costing_batch(
+        costeo.BatchFinalizeInput(operation_ids=["a", "a", "b", "c"]), {"sub": "controller"})
+    assert closed == ["a", "b"]
+    assert response["completed"] == 1
+    assert response["failed"] == 2
+    assert [row["status"] for row in response["results"]] == ["DEFINITIVO", "ERROR", "ERROR"]

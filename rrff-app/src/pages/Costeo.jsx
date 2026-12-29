@@ -6,7 +6,7 @@ import {
   createExpenseCatalogItem, createExpenseTemplate,
   deleteCosteoOperation, downloadCosteoXlsx, fetchCosteoOperations, fetchCosteoSummary, fetchCurrentCosts,
   fetchCosteoLines, fetchCosteoOperation, fetchExpenseCatalog, fetchExpenseTemplates, fetchReceivableCosteo, fetchValuedLots, previewCosteoDocuments,
-  importCosteoBatchShipment, inspectCosteoBatchShipment, previewCosteoBatch,
+  finalizeCosteoBatch, importCosteoBatchShipment, inspectCosteoBatchShipment, previewCosteoBatch,
   saveCosteoExpenses, saveCosteoPayments, uploadCosteoDocument,
   updateExpenseCatalogItem, updateExpenseTemplate,
 } from '../api';
@@ -80,6 +80,7 @@ export default function Costeo() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [resumeId, setResumeId] = useState('');
+  const [bulkReport, setBulkReport] = useState(null);
 
   const refresh = useCallback(async () => {
     setLoading(true); setError('');
@@ -120,11 +121,12 @@ export default function Costeo() {
     </header>
     <nav className="cost-tabs" aria-label="Secciones de Costeo">{TABS.map(item => <button key={item} className={tab === item ? 'active' : ''} onClick={() => setTab(item)}>{item}</button>)}</nav>
     {error && <div className="cost-alert error">⚠ {error}</div>}
+    {bulkReport && tab === 'Historial' && <div className={`cost-alert ${bulkReport.failed ? 'warning' : 'success'}`} role="status">{bulkReport.completed} costeos definitivos calculados · {bulkReport.failed} pendientes de revisión.{bulkReport.results.filter(item => item.status === 'ERROR').map(item => <div key={item.operation_id}>{item.reference || item.operation_id}: {item.message}</div>)}</div>}
     {loading ? <div className="cost-loading">Actualizando información…</div> : <>
       {tab === 'Resumen' && <Summary summary={summary} operations={operations} onNew={() => { setResumeId(''); setTab('Nuevo costeo'); }} onResume={id => { setResumeId(id); setTab('Nuevo costeo'); }} onDelete={removeOperation} />}
       {tab === 'Nuevo costeo' && <NewCosting key={resumeId || 'new'} resumeId={resumeId} onDone={() => { setResumeId(''); setTab('Historial'); refresh(); }} />}
       {tab === 'Carga masiva' && <BatchCosting onResume={id => { setResumeId(id); setTab('Nuevo costeo'); }} />}
-      {tab === 'Historial' && <Operations rows={operations} onResume={id => { setResumeId(id); setTab('Nuevo costeo'); }} onDelete={removeOperation} />}
+      {tab === 'Historial' && <Operations rows={operations} onResume={id => { setResumeId(id); setTab('Nuevo costeo'); }} onDelete={removeOperation} onBulkDone={async report => { setBulkReport(report); await refresh(); }} />}
       {tab === 'Costos por SKU' && <Costs rows={costs} />}
       {tab === 'Lotes e inventario' && <Lots rows={lots} operations={operations} onSaved={refresh} />}
       {tab === 'Conciliaciones' && <Empty>Las diferencias entre snapshots aparecerán aquí después de la primera comparación de inventarios.</Empty>}
@@ -148,10 +150,29 @@ function Summary({ summary, operations, onNew, onResume, onDelete }) {
   </>;
 }
 
-function Operations({ rows, compact = false, onResume, onDelete }) {
+function Operations({ rows, compact = false, onResume, onDelete, onBulkDone }) {
+  const [selected, setSelected] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
   if (!rows.length) return <Empty>Todavía no hay operaciones de costeo guardadas.</Empty>;
   const hasActions = onResume || onDelete;
-  return <div className="cost-table-wrap"><table className="cost-table"><thead><tr><th>Referencia</th><th>Proveedor</th><th>PI</th><th>Estado</th><th>Discrepancias</th><th>Actualizado</th>{hasActions && <th>Acciones</th>}</tr></thead><tbody>{rows.map(row => <tr key={row.id}><td><strong>{row.referencia || row.id.slice(-8)}</strong></td><td>{row.proveedor || 'Sin informar'}</td><td>{Array.isArray(row.pi_referencias) ? row.pi_referencias.join(', ') : '—'}</td><td><Status value={row.estado} /></td><td className={row.discrepancias_pendientes ? 'cost-danger' : ''}>{row.discrepancias_pendientes || 0}</td><td>{row.actualizado_en ? new Date(row.actualizado_en).toLocaleString('es-CL') : '—'}</td>{hasActions && <td><div className="cost-row-actions">{onResume && ['BORRADOR','ESTIMADO','RECTIFICADO'].includes(row.estado) && <button className="cost-link" onClick={() => onResume(row.id)}>Continuar</button>}{onDelete && <button className="cost-delete" onClick={() => onDelete(row)}>Eliminar</button>}</div></td>}</tr>)}</tbody></table>{!compact && <p className="cost-table-note">La eliminación es definitiva e incluye cualquier recepción, lote y movimiento generado por el costeo. La acción queda registrada en auditoría.</p>}</div>;
+  const eligible = rows.filter(row => row.metadata?.batch_key && ['BORRADOR', 'ESTIMADO'].includes(row.estado));
+  const allSelected = eligible.length > 0 && eligible.every(row => selected.includes(row.id));
+  async function finalizeSelected() {
+    setBusy(true); setError('');
+    try {
+      const report = await finalizeCosteoBatch(selected);
+      setSelected([]);
+      await onBulkDone(report);
+    } catch (cause) { setError(cause.message); }
+    finally { setBusy(false); }
+  }
+  return <div className="cost-table-wrap">
+    {onBulkDone && <div className="cost-batch-summary"><strong>{selected.length} seleccionados</strong><button className="cost-secondary" disabled={busy || !eligible.length} onClick={() => setSelected(allSelected ? [] : eligible.map(row => row.id))}>{allSelected ? 'Quitar selección' : 'Seleccionar todos los pendientes'}</button><button className="cost-primary" disabled={busy || !selected.length} onClick={finalizeSelected}>{busy ? 'Calculando…' : `Costear seleccionados (${selected.length})`}</button><span>Calcula y guarda los costos definitivos. La recepción del inventario se confirma por separado.</span></div>}
+    {error && <div className="cost-alert error">{error}</div>}
+    <table className="cost-table"><thead><tr>{onBulkDone && <th>Elegir</th>}<th>Referencia</th><th>Proveedor</th><th>PI</th><th>Estado</th><th>Discrepancias</th><th>Actualizado</th>{hasActions && <th>Acciones</th>}</tr></thead><tbody>{rows.map(row => <tr key={row.id}>{onBulkDone && <td><input type="checkbox" aria-label={`Seleccionar ${row.referencia || row.id}`} checked={selected.includes(row.id)} disabled={busy || !eligible.some(item => item.id === row.id)} onChange={event => setSelected(current => event.target.checked ? [...current, row.id] : current.filter(id => id !== row.id))} /></td>}<td><strong>{row.referencia || row.id.slice(-8)}</strong></td><td>{row.proveedor || 'Sin informar'}</td><td>{Array.isArray(row.pi_referencias) ? row.pi_referencias.join(', ') : '—'}</td><td><Status value={row.estado} /></td><td className={row.discrepancias_pendientes ? 'cost-danger' : ''}>{row.discrepancias_pendientes || 0}</td><td>{row.actualizado_en ? new Date(row.actualizado_en).toLocaleString('es-CL') : '—'}</td>{hasActions && <td><div className="cost-row-actions">{onResume && ['BORRADOR','ESTIMADO','RECTIFICADO'].includes(row.estado) && <button className="cost-link" onClick={() => onResume(row.id)}>Continuar</button>}{onDelete && <button className="cost-delete" onClick={() => onDelete(row)}>Eliminar</button>}</div></td>}</tr>)}</tbody></table>
+    {!compact && <p className="cost-table-note">La eliminación es definitiva e incluye cualquier recepción, lote y movimiento generado por el costeo. La acción queda registrada en auditoría.</p>}
+  </div>;
 }
 
 function normalizeStoredLine(row) {
@@ -231,7 +252,7 @@ function BatchCosting({ onResume }) {
     <div className="cost-batch-intro"><label>Archivo ZIP<input type="file" accept=".zip,application/zip" disabled={busy} onChange={event => { setFile(event.target.files?.[0] || null); setPreview(null); setResults({}); }} /></label><button className="cost-primary" disabled={busy || !file} onClick={inspectZip}>{busy && !preview ? 'Revisando…' : 'Revisar envíos'}</button><span>Máximo: 100 MB, 40 envíos. La vista previa dura 24 horas.</span></div>
     {error && <div className="cost-alert error">{error}</div>}
     {preview && <><div className="cost-batch-summary"><strong>{rows.length} envíos encontrados</strong><span>{counted.filter(item => item.status === 'ESTIMADO').length} calculados como estimados · {counted.filter(item => item.status === 'REVISAR').length} pendientes de revisión · {counted.filter(item => item.status === 'ERROR').length} fallidos</span><button className="cost-primary" disabled={busy || !rows.some(ready)} onClick={importAll}>{busy ? progress : 'Importar y calcular los preparados'}</button></div>
-      <p className="cost-batch-note">Ingresa el dólar base y la fecha efectiva de recepción de cada envío. El costeo aplica × 1,05 y propone los gastos estándar como estimados. La fecha se usará al confirmar la recepción para crear lotes en orden FIFO; puedes ajustarla si una parte llegó otro día.</p>
+      <p className="cost-batch-note">Ingresa el dólar base y la fecha efectiva de recepción de cada envío. El costeo aplica × 1,05 y propone los gastos estándar. Después, en Historial, selecciona varios y pulsa «Costear seleccionados». La fecha se propone al confirmar la recepción para crear lotes FIFO; puedes ajustarla si una parte llegó otro día.</p>
       <div className="cost-batch-list">{rows.map(row => { const result = results[row.reference]; const blocked = row.errors?.length || row.existing_operation;
         return <article className="cost-batch-row" key={row.reference}><div className="cost-batch-row-head"><div><strong>{row.reference}</strong><small>{row.supplier || 'Proveedor por revisar'} · Invoice {row.invoice_reference || 'sin número detectado'}</small></div><span className="cost-reference-status">{result?.status || (row.existing_operation ? `Ya importado · ${row.existing_status}` : row.errors?.length ? 'Revisar archivos' : row.inspected ? 'Preparado' : 'Revisando…')}</span></div>
           <div className="cost-batch-files">{(row.files || []).map(item => <span key={item.path}>{item.role || 'Sin clasificar'}: {item.name}</span>)}</div>

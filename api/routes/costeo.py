@@ -39,7 +39,7 @@ from api.services.costing_engine import (
     weighted_exchange_rate,
 )
 from api.services.costing_inventory import receive_costed_inventory
-from api.services.costing_batch import MAX_BATCH_BYTES, read_archive_member, scan_costing_archive
+from api.services.costing_batch import MAX_BATCH_BYTES, MAX_BATCH_SHIPMENTS, read_archive_member, scan_costing_archive
 
 router = APIRouter()
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -242,6 +242,10 @@ class BatchImportInput(BaseModel):
     reference: str
     base_rate: Decimal
     fecha_recepcion: date
+
+
+class BatchFinalizeInput(BaseModel):
+    operation_ids: list[str]
 
 
 class CloseInput(BaseModel):
@@ -560,6 +564,41 @@ async def import_costing_batch_shipment(token: str, body: BatchImportInput,
             "status": "ESTIMADO", "invoice_total_usd": data["invoice_total_usd"],
             "cost_total_clp": calculation["total_cost_clp"], "sku_count": data["sku_count"],
             "message": "Calculado como estimado; revisa gastos y datos antes del cierre definitivo"}
+
+
+@router.post("/batch/finalize")
+def finalize_costing_batch(body: BatchFinalizeInput,
+                           payload: dict = Depends(require_permission("can_manage_costeo"))):
+    ids = list(dict.fromkeys(body.operation_ids))
+    if not ids or len(ids) > MAX_BATCH_SHIPMENTS:
+        raise HTTPException(400, "Selecciona entre 1 y 40 costeos para calcular")
+    results = []
+    for operation_id in ids:
+        with engine.connect() as conn:
+            row = conn.execute(text("SELECT referencia,estado,metadata->>'batch_key' AS batch_key FROM costeo_operaciones WHERE id=:id"),
+                               {"id": operation_id}).fetchone()
+        if not row:
+            results.append({"operation_id": operation_id, "status": "ERROR", "message": "Costeo no encontrado"})
+            continue
+        if not row.batch_key:
+            results.append({"operation_id": operation_id, "reference": row.referencia,
+                            "status": "ERROR", "message": "Esta acción es para costeos de carga masiva"})
+            continue
+        if row.estado == "DEFINITIVO":
+            results.append({"operation_id": operation_id, "reference": row.referencia,
+                            "status": "EXISTENTE", "message": "Ya tiene costeo definitivo"})
+            continue
+        try:
+            closed = close_operation(operation_id, CloseInput(estado="DEFINITIVO"), payload)
+            results.append({"operation_id": operation_id, "reference": row.referencia,
+                            "status": "DEFINITIVO", "version_id": closed["version_id"],
+                            "message": "Costo definitivo calculado"})
+        except (HTTPException, ValueError) as exc:
+            results.append({"operation_id": operation_id, "reference": row.referencia,
+                            "status": "ERROR", "message": str(exc.detail if isinstance(exc, HTTPException) else exc)})
+    return {"results": results,
+            "completed": sum(item["status"] == "DEFINITIVO" for item in results),
+            "failed": sum(item["status"] == "ERROR" for item in results)}
 
 
 @router.post("/operations")
